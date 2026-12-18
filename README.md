@@ -1,0 +1,144 @@
+# atomichron
+
+A Wi-Fi-synced clock that replaces two "atomic" radio clocks which lost
+their sync and kept ticking as if nothing were wrong. Spun out of the
+critterchron sandbox on 2026-12-18; it shares no code with critterchron,
+though it can report to the same Stra2us service.
+
+Everything below is design intent from the kickoff conversation. Nothing
+has been built or measured yet. Current, battery-life and lifetime
+figures are estimates from memory and rough arithmetic.
+
+## Goals
+
+- Parts cost under $100 per clock.
+- More than a year between charges, on USB-chargeable cells (no pouch
+  cells).
+- Display changes once a minute, accurate to within 60 seconds.
+- Time, timezone and DST come from the network. No user interface.
+- **Never wrong-but-plausible.** If it can't trust its time, it stops or
+  blanks; it does not keep ticking.
+
+## Two builds
+
+### A. Mechanical hands (ATtiny85 + Photon 2)
+
+A stock quartz movement with its PCB removed. An ATtiny85 on a 32.768 kHz
+watch crystal drives the coil directly from two pins (alternating
+polarity, about 30 ms per step, series resistor sized on the bench). A
+Photon 2 hibernates and sends one pulse a day on a single wire.
+
+How the sync works:
+
+- The tiny counts steps since the last pulse, modulo 43,200 (one trip
+  round a 12-hour dial). It never knows the time of day.
+- The Photon pulses at the same local wall-clock time every day (03:00).
+  The rising edge means "your count should be zero now".
+- Behind: the tiny fires extra steps quickly. Ahead: it skips ticks. The
+  movement cannot run backwards.
+- DST falls out for free: a 23-hour day looks like an early pulse (jump
+  3,600 steps), a 25-hour day looks like a late one (hold an hour).
+- First pulse after power-up is adopted as the reference with no
+  correction, because the count is meaningless until then.
+- The user sets the hands once with the movement's own knob.
+
+Pulse protocol (one wire, 100 kΩ pull-down, timing taken from the rising
+edge, anything outside the windows ignored as a glitch):
+
+| Meaning | Length | Accept window |
+|---|---|---|
+| Sync | 100 ms | 70–130 ms |
+| Halt (battery low) | 300 ms | 250–350 ms |
+| Start (battery recovered) | 500 ms | 450–550 ms |
+
+Failure behavior:
+
+- **Battery low:** Photon sends halt. The tiny stops the hands and
+  discards its count. No automatic catch-up after charging; the user sets
+  the hands again, as with any battery change.
+- **After charging:** while halted, the Photon wakes hourly and sends
+  start once the voltage recovers. A power switch does the same thing.
+- **No sync for about 30 days:** the tiny stops the hands. Crystal drift
+  is about 2 s/day, so that is roughly the 60-second budget.
+- **Slipped hands:** not detected in the base build. Optional fix is one
+  Hall sensor read by the Photon at 03:00 (minute hand should be at 12).
+
+ATtiny85 pin plan (the whole chip runs from the watch crystal; Timer0
+gives an exact 128 Hz tick):
+
+| Pin | Use |
+|---|---|
+| 1 | reset, unconnected |
+| 2, 3 | crystal (load caps to ground only if it won't start without) |
+| 4 | ground |
+| 5 | coil A, via series resistor |
+| 6 | coil B |
+| 7 | sync in from Photon, 100 kΩ to ground |
+| 8 | 3.3 V from the Photon's 3V3 pin, 0.1 µF to ground |
+
+Pull the chip from its socket to program it; the coil sits on the
+programming pins. Once fused for the crystal, ISP must run very slowly.
+
+Power: battery pack → TP4056 board with protection (B+/B−) → OUT+/OUT− →
+Photon 2 battery input → 3V3 pin → ATtiny. Charge through the TP4056's
+USB-C port. Pack on hand: PKCELL ICR18650 6600 mAh 1S3P.
+
+Estimated draw: about 3,000–3,500 mAh/yr (coil ~1,300, Photon hibernate
+~900, self-discharge and the rest).
+
+### B. E-paper digits
+
+One small e-paper panel per digit, portrait, colon printed on the
+faceplate. Only the minutes-ones digit updates every minute.
+
+- Parts on hand: Waveshare 2.9" modules, rev 2.1, 296×128 (active area
+  about 67 × 29 mm), 4-wire SPI. Also some 2.7" HATs, usable for hours
+  only if they are the older panel without partial refresh.
+- Wiring: MOSI, SCK, DC and RST shared; one CS and one BUSY per panel.
+  Two digits = 8 GPIOs, four = 12.
+- Library: GxEPD2 (supports Particle and ESP32).
+- Panel care: partial refresh for minute ticks, full refresh rarely
+  (hourly at most), sleep or power off the panel after every update,
+  redraw only changed segments, stock waveform, out of direct sun. Make
+  the ones digit easy to swap; it is the wear item.
+- Deployment chip: the Photon 2 is fine for prototyping but drains the
+  pack in under a year when waking every minute. An ESP32-C6 is the
+  likely final choice.
+- Measure the module's standby current; switch its power from a GPIO if
+  the breakout leaks.
+
+## First prototype
+
+Two 2.9" panels driven from a Photon 2, to prove the display code:
+partial refresh, digit rendering, and per-panel chip select.
+
+## Bill of materials (mechanical build)
+
+Prices not yet sourced.
+
+| Part | Spec | Qty | Notes |
+|---|---|---|---|
+| Wi-Fi board | Particle Photon 2 | 1 | on hand |
+| Timekeeper | ATtiny85, DIP-8 | 1 | probably on hand |
+| Socket | DIP-8 | 1 | |
+| Crystal | 32.768 kHz, 12.5 pF, ±20 ppm, through-hole | 3 | spares |
+| Load capacitors | 18 pF C0G | 4 | may not be needed |
+| Decoupling capacitor | 0.1 µF ceramic | 1 | |
+| Coil resistor | assortment covering 100–470 Ω | 1 kit | value set on the bench |
+| Pull-down | 100 kΩ | 1 | sync line |
+| Movement | quartz, step/ticking type, hour and minute hands | 2–3 | not continuous sweep |
+| Battery | 1S 18650 pack, 6,000+ mAh | 1 | on hand |
+| Charger | TP4056 USB-C with DW01A protection | 1 | with CC resistors |
+| Power switch | small slide switch | 1 | restarts the tiny |
+| Misc | perfboard, wire, 2×3 header | — | |
+
+## Open questions
+
+- Coil resistance, minimum reliable pulse width and maximum fast-step
+  rate for the chosen movement.
+- Whether the crystal starts without external load capacitors.
+- Photon 2 battery-voltage sensing: built in, or add a divider.
+- Battery pack polarity and whether it has its own protection board.
+- Tick style for the mechanical build: one step a second, or a 60-step
+  burst once a minute.
+- Real sleep currents for everything.
