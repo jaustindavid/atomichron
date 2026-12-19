@@ -38,12 +38,14 @@ static const uint8_t SEQ[8] = {
     0b1000, 0b1100, 0b0100, 0b0110, 0b0010, 0b0011, 0b0001, 0b1001,
 };
 
-// The datasheet's 1/64 gearbox would give 4096 half-steps per turn, but
-// most of these motors are really ~63.68:1, i.e. ~4075.8. For a hand that
-// turns continuously the difference is about 7 dial-minutes a day, so this
-// is a tunable (cloud function "cal"), to be replaced by a measured count
-// between home-sensor passes once there is a sensor.
-static double g_stepsPerRev = 4075.7728;
+// The datasheet's 1/64 gearbox gives 4096 half-steps per turn. Many
+// 28BYJ-48s are really ~63.68:1 (~4075.8 steps), which for a hand that
+// turns continuously would be about 7 dial-minutes a day of error. The
+// motors in this kit are the true 64:1 kind: on 2026-12-19 a ten-turn
+// test landed ~18 degrees short at 4075.8 and dead on at 4096. Motors
+// from another batch may differ, so this stays tunable (cloud function
+// "cal") until a home sensor lets the firmware measure it.
+static double g_stepsPerRev = 4096.0;
 
 static long g_pos = 0;          // where the motor is, in steps since boot
 static long g_target = 0;       // where it should be
