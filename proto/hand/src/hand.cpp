@@ -23,7 +23,7 @@
 //   cal   "S"     set steps per revolution, decimals allowed
 //   speed "US"    microseconds per step (smaller = faster)
 //   stop  ""      halt wherever it is
-// Cloud variable: pos (steps since boot).
+// Cloud variables: pos (steps since boot), vbat (battery volts).
 
 #include "Particle.h"
 
@@ -110,6 +110,17 @@ static int fnSpeed(String arg) {
     return (int)us;
 }
 
+// The Photon 2 wires LI+ to an internal ADC channel (A6, "VBAT_MEAS")
+// scaled so 0-4095 spans 0-5 V; the 819.2 divisor is from Particle's
+// Photon 2 datasheet. Averaged because single ADC reads are noisy, and
+// read while the motor is idle or moving alike — a dip during a move is
+// itself useful information about how hard the motor loads the pack.
+static double readVbat() {
+    long sum = 0;
+    for (int i = 0; i < 16; i++) sum += analogRead(A6);
+    return (sum / 16.0) / 819.2;
+}
+
 static int fnStop(String) {
     stopClock();
     g_target = g_pos;
@@ -127,6 +138,7 @@ void setup() {
     Particle.function("speed", fnSpeed);
     Particle.function("stop", fnStop);
     Particle.variable("pos", g_posVar);
+    Particle.variable("vbat", readVbat);
 }
 
 void loop() {
