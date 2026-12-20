@@ -21,3 +21,8 @@
 #define STRA2US_HOST         "stra2us.example.com"
 #define STRA2US_PORT         8153
 #define STRA2US_APP          "atomichron"
+
+// ESP32 (marten) clocks only: Wi-Fi credentials. Particle (fisher) clocks
+// keep theirs in the Particle cloud and ignore these.
+#define WIFI_SSID            "wifi-name"
+#define WIFI_PASSWORD        "wifi-password"

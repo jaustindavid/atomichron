@@ -120,6 +120,11 @@ raccoons and tanuki. The animal says what the clock is built on:
 - `fw/fisher/` — battery e-paper clock on a Photon 2: one 2.9" panel in
   landscape showing HH:MM, redrawn every 90 s and running up to a minute
   fast by design. The header comment explains the schedule.
+- `fw/marten/` — the same clock on an ESP32 (first target: Seeed XIAO
+  ESP32-C6). Deep sleep between redraws, NTP for time, Wi-Fi credentials
+  from the device header, flashing over USB. Shares fisher's Stra2us and
+  crypto sources; its panel and drawing code is still a hand-kept copy.
+  No battery sensing until a voltage divider is fitted.
 - `proto/digit/` — one big digit on one panel, for judging proportions.
 - `proto/hand/` — 28BYJ-48 stepper test for the 24-hour hand, with a
   battery-voltage reading.
@@ -128,6 +133,8 @@ Build and flash a fisher clock with the Makefile:
 
     make flash DEVICE=felix_fisher     # compile + flash over USB
     make ota   DEVICE=felix_fisher     # compile + flash over Wi-Fi
+
+    make flash-marten DEVICE=monte_marten PORT=/dev/cu.usbmodemXXXX
 
 A sleeping clock cannot be flashed: press RESET and flash within two
 minutes. The prototypes build directly, e.g.

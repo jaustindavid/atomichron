@@ -22,7 +22,15 @@
 
 #pragma once
 
+// Builds for both clock families: Particle (fisher) and Arduino-ESP32
+// (marten). The two differ only in the TCP client class and where the
+// current time comes from; see the top of Stra2us.cpp.
+#if defined(PLATFORM_ID)    // set by every Particle Device OS build
 #include "Particle.h"
+#else
+#include <Arduino.h>
+#include <WiFi.h>
+#endif
 
 class Stra2us {
 public:

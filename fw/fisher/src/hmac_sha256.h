@@ -3,6 +3,14 @@
 
 #include "sha256.h"
 
+// The ESP32 system libraries (wpa_supplicant) export their own C function
+// called hmac_sha256, with a different signature, and the linker refuses
+// two. Renaming ours at the preprocessor keeps this file's API and every
+// caller unchanged on both platforms. (Not needed for the _init/_update/
+// _final names, which do not clash.) This is the one edit made to the
+// copy taken from critterchron.
+#define hmac_sha256 atomichron_hmac_sha256
+
 #ifdef __cplusplus
 extern "C" {
 #endif

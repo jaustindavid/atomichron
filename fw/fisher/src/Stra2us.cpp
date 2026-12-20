@@ -1,9 +1,22 @@
 #include "Stra2us.h"
 #include "hmac_sha256.h"
 
+#include <ctype.h>
 #include <stdarg.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
+
+// The only platform-specific pieces. Both TCP classes share the Arduino
+// Client shape (connect / write / available / read / connected / stop),
+// so nothing below this block cares which one it has.
+#if defined(PLATFORM_ID)    // set by every Particle Device OS build
+typedef TCPClient S2Tcp;
+static inline long s2Now() { return (long)Time.now(); }
+#else
+typedef WiFiClient S2Tcp;
+static inline long s2Now() { return (long)time(nullptr); }
+#endif
 
 // One request at a time, always from the application thread, so the
 // buffers are static rather than on the stack. Replies here are tiny
@@ -102,7 +115,7 @@ int Stra2us::roundTrip_(const char* uri, int reqLen,
     body = nullptr;
     bodyLen = 0;
 
-    TCPClient tcp;
+    S2Tcp tcp;
     if (!tcp.connect(host_, port_)) {
         setErr_("connect failed");
         return -1;
@@ -179,7 +192,7 @@ int Stra2us::roundTrip_(const char* uri, int reqLen,
         setErr_("bad reply signature");
         return -1;
     }
-    long skew = atol(ts) - (long)Time.now();
+    long skew = atol(ts) - s2Now();
     if (skew > MAX_SKEW_S || skew < -MAX_SKEW_S) {
         setErr_("stale reply");
         return -1;
@@ -201,7 +214,7 @@ Stra2us::Result Stra2us::fetch_(const char* fullKey, double& out) {
         return FAILED;
     }
     char ts[16], sig[65];
-    snprintf(ts, sizeof(ts), "%lu", (unsigned long)Time.now());
+    snprintf(ts, sizeof(ts), "%lu", (unsigned long)s2Now());
     sign_(uri, nullptr, 0, ts, sig);
 
     int reqLen = snprintf(s_req, sizeof(s_req),
@@ -278,7 +291,7 @@ int Stra2us::publish(const char* topic, const char* text) {
     }
     size_t bodyLen = strlen(text);
     char ts[16], sig[65];
-    snprintf(ts, sizeof(ts), "%lu", (unsigned long)Time.now());
+    snprintf(ts, sizeof(ts), "%lu", (unsigned long)s2Now());
     sign_(uri, (const uint8_t*)text, bodyLen, ts, sig);
 
     int reqLen = snprintf(s_req, sizeof(s_req),

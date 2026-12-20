@@ -12,7 +12,23 @@
 PARTICLE ?= particle
 BIN       = build/fisher-$(DEVICE).bin
 
-.PHONY: fisher flash ota check clean
+# ESP32 (marten) clocks build with arduino-cli. The sketch is assembled in
+# build/ because arduino-cli wants <dir>/<dir>.ino with every source file
+# beside it; the shared Stra2us and crypto sources are copied in from
+# fw/fisher/src so both families compile the very same files.
+#
+#   make marten        DEVICE=monte_marten              compile
+#   make flash-marten  DEVICE=monte_marten PORT=/dev/cu.usbmodemXXXX
+#
+# The board must be awake to accept an upload: within boot_awake_s of a
+# RESET, or hold BOOT while plugging it in.
+ARDUINO_CLI ?= arduino-cli
+MARTEN_FQBN ?= esp32:esp32:XIAO_ESP32C6
+MARTEN_DIR   = build/marten-$(DEVICE)/marten
+MARTEN_OUT   = build/marten-$(DEVICE)/out
+SHARED_SRC   = Stra2us.h Stra2us.cpp hmac_sha256.h hmac_sha256.cpp sha256.h sha256.cpp
+
+.PHONY: fisher flash ota marten flash-marten check clean
 
 check:
 	@test -n "$(DEVICE)" || { echo "usage: make fisher DEVICE=<name>"; exit 1; }
@@ -29,6 +45,18 @@ flash: fisher
 
 ota: fisher
 	$(PARTICLE) flash $(DEVICE) $(BIN)
+
+marten: check
+	@! grep -q PASTE_WIFI devices/$(DEVICE).h || { echo "devices/$(DEVICE).h still has the placeholder Wi-Fi settings"; exit 1; }
+	@mkdir -p $(MARTEN_DIR)
+	cp fw/marten/marten.ino $(MARTEN_DIR)/
+	cd fw/fisher/src && cp $(SHARED_SRC) $(CURDIR)/$(MARTEN_DIR)/
+	cp devices/$(DEVICE).h $(MARTEN_DIR)/creds.h
+	$(ARDUINO_CLI) compile --fqbn $(MARTEN_FQBN) --build-path $(MARTEN_OUT) $(MARTEN_DIR)
+
+flash-marten: marten
+	@test -n "$(PORT)" || { echo "usage: make flash-marten DEVICE=<name> PORT=/dev/cu.usbmodemXXXX"; exit 1; }
+	$(ARDUINO_CLI) upload --fqbn $(MARTEN_FQBN) -p $(PORT) --input-dir $(MARTEN_OUT) $(MARTEN_DIR)
 
 clean:
 	rm -rf build fw/fisher/src/creds.h

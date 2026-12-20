@@ -3,3 +3,6 @@
 
 # Per-build copy of a device header; contains a secret.
 fw/*/src/creds.h
+
+# Build output. Includes per-device copies of creds.h, so it must never be committed.
+build/

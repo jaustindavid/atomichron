@@ -1,0 +1,589 @@
+// atomichron "marten" — battery e-paper clock on an ESP32.
+// First target: Seeed XIAO ESP32-C6 (monte_marten).
+//
+// The ESP32 sibling of fw/fisher (Photon 2). Same panel, same HH:MM
+// display, same Stra2us settings and status line, same redraw grid — see
+// the header of fw/fisher/src/fisher.cpp for the schedule and for why the
+// display deliberately runs a little fast. What differs is everything
+// around sleep, time and Wi-Fi, which is why this is a separate file and
+// not a port by #ifdef.
+//
+// SHARED CODE. Stra2us.{h,cpp} and the SHA-256/HMAC files are the same
+// files fisher uses (the Makefile copies them in from fw/fisher/src). The
+// panel driver and the digit drawing below are a straight COPY of fisher's
+// and must be kept in step by hand for now; they should move to a shared
+// file once this build is proven on hardware.
+//
+// Wiring (XIAO ESP32-C6, names as printed on the board):
+//   module VCC  -> 3V3          module CS   -> D3
+//   module GND  -> GND          module DC   -> D4
+//   module DIN  -> D10 (MOSI)   module RST  -> D5
+//   module CLK  -> D8  (SCK)    module BUSY -> D9
+// Left free on purpose:
+//   D0, D1 — the 32.768 kHz watch crystal (not fitted yet, see below)
+//   D2     — battery voltage divider (not fitted yet, see below)
+//
+// --- How an ESP32 clock differs from the Photon one ---------------------
+// Deep sleep. Between redraws the chip is in deep sleep at microamps
+// (the Photon's lighter sleep costs ~550 uA and is most of its budget).
+// The price: every wake is a restart. setup() runs from the top each
+// time and ordinary variables are gone, so everything that must survive —
+// settings, when we last synced, what is on the glass — lives in RTC
+// memory (RTC_DATA_ATTR), which deep sleep preserves and any other reset
+// re-initialises. loop() is never reached.
+//
+// Timekeeping. The system clock keeps running through deep sleep, but
+// until the watch crystal is fitted it runs on the chip's internal RC
+// oscillator, which drifts far more than a crystal. drift_s in the status
+// line is the measurement to watch; shorten sync_interval_s if it is
+// large.
+//
+// Wi-Fi. There is no Particle cloud holding credentials or offering OTA:
+// the SSID and password come from the git-ignored device header, time
+// comes from NTP, and reflashing is over USB.
+//
+// Reflashing. A deep-sleeping board drops off USB. After a RESET (or
+// power-up) it stays awake for boot_awake_s, during which an upload
+// works. Failing that, hold the BOOT button while plugging in.
+//
+// --- Not done yet --------------------------------------------------------
+// Battery sensing. The XIAO has no battery-voltage input, so there is no
+// "bAtt" shutdown and no boot readout here until the divider is fitted on
+// D2 (two 1M resistors, battery+ to GND, midpoint to D2, 0.1 uF from D2
+// to GND; reading x2 = volts). Until then the status line omits vbat.
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <WiFi.h>
+#include <time.h>
+#include <esp_sleep.h>
+#include <esp_sntp.h>
+#include <driver/gpio.h>
+
+#include "creds.h"
+#include "Stra2us.h"
+
+// ---------------------------------------------------------------- pins --
+
+static const int PIN_CS   = D3;
+static const int PIN_DC   = D4;
+static const int PIN_RST  = D5;
+static const int PIN_BUSY = D9;
+static const int PIN_SCK  = D8;
+static const int PIN_MOSI = D10;
+
+// --------------------------------------------- state that survives sleep --
+
+// Live-tunable settings; same keys, defaults and limits as fisher (see
+// atomichron.s2s.yaml). Held in RTC memory so a value read from Stra2us
+// at one sync is still in force on every wake until the next.
+static const float TZ_STD_HOURS_DEFAULT = -5.0f;
+static const int   DST_RULE_DEFAULT     = 1;
+RTC_DATA_ATTR static float g_tzStdHours = TZ_STD_HOURS_DEFAULT;
+RTC_DATA_ATTR static long  g_dstRule    = DST_RULE_DEFAULT;
+
+RTC_DATA_ATTR static long g_redrawPeriodS = 90;
+RTC_DATA_ATTR static long g_redrawOffsetS = 30;
+RTC_DATA_ATTR static long g_timeAdvanceS  = 60;
+RTC_DATA_ATTR static long g_syncIntervalS = 6 * 3600;
+RTC_DATA_ATTR static long g_syncStaleS    = 3 * 86400;
+RTC_DATA_ATTR static long g_syncRetryS    = 30 * 60;
+RTC_DATA_ATTR static long g_bootAwakeS    = 120;
+RTC_DATA_ATTR static long g_rotation      = 0;
+
+struct Tunable { const char* key; long* value; long def; long lo; long hi; };
+static const Tunable TUNABLES[] = {
+    { "redraw_period_s",  &g_redrawPeriodS, 90,        30,   3600 },
+    { "redraw_offset_s",  &g_redrawOffsetS, 30,        0,    3599 },
+    { "time_advance_s",   &g_timeAdvanceS,  60,        0,    600 },
+    { "sync_interval_s",  &g_syncIntervalS, 6 * 3600,  600,  86400 },
+    { "sync_stale_s",     &g_syncStaleS,    3 * 86400, 3600, 30 * 86400 },
+    { "sync_retry_s",     &g_syncRetryS,    30 * 60,   60,   6 * 3600 },
+    { "boot_awake_s",     &g_bootAwakeS,    120,       30,   3600 },
+    { "display_rotation", &g_rotation,      0,         0,    1 },
+};
+
+RTC_DATA_ATTR static int64_t  g_lastSync     = 0;
+RTC_DATA_ATTR static int64_t  g_lastSyncTry  = 0;
+RTC_DATA_ATTR static int64_t  g_lastSlot     = 0;
+RTC_DATA_ATTR static int      g_lastShownMin = -1;   // -2 = dashes on screen
+RTC_DATA_ATTR static bool     g_baseValid    = false;
+RTC_DATA_ATTR static uint32_t g_updates      = 0;
+RTC_DATA_ATTR static uint32_t g_wakes        = 0;
+RTC_DATA_ATTR static long     g_lastDriftS   = 0;
+RTC_DATA_ATTR static long     g_lastRefreshMs = 0;
+RTC_DATA_ATTR static long     g_lastSyncMs   = 0;    // radio-on time of the last sync
+RTC_DATA_ATTR static char     g_s2Status[64] = "off";
+
+// Anything after 2023 means the clock has been set at least once.
+static bool timeValid() { return time(nullptr) > 1700000000; }
+
+// --------------------------------------------------------------- panel --
+// COPY of fw/fisher/src/fisher.cpp's panel driver. Keep in step.
+
+static const int PW = 128, PH = 296;
+static const int ROW_BYTES = PW / 8;
+static uint8_t fb[ROW_BYTES * PH];          // bit set = white
+
+// Partial-refresh waveform from Waveshare's open-source driver
+// (epd2in9_V2.cpp, MIT-style licence, (c) Waveshare 2020), unmodified.
+static const uint8_t LUT_PARTIAL[153] = {
+    0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x80,0x80,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x40,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x80,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x0A,0x00,0x00,0x00,0x00,0x00,0x02,
+    0x01,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x01,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x22,0x22,0x22,0x22,0x22,0x22,0x00,0x00,0x00,
+};
+
+static void cmd(uint8_t c) {
+    digitalWrite(PIN_DC, LOW);
+    digitalWrite(PIN_CS, LOW);
+    SPI.transfer(c);
+    digitalWrite(PIN_CS, HIGH);
+}
+
+static void data(uint8_t d) {
+    digitalWrite(PIN_DC, HIGH);
+    digitalWrite(PIN_CS, LOW);
+    SPI.transfer(d);
+    digitalWrite(PIN_CS, HIGH);
+}
+
+// BUSY is active HIGH. Returns ms waited, or -1 on timeout.
+static long waitIdle(unsigned long timeoutMs) {
+    unsigned long start = millis();
+    while (digitalRead(PIN_BUSY) == HIGH) {
+        if (millis() - start > timeoutMs) return -1;
+        delay(2);
+    }
+    return (long)(millis() - start);
+}
+
+static void setWindowFull() {
+    cmd(0x44); data(0x00); data(ROW_BYTES - 1);
+    cmd(0x45); data(0x00); data(0x00); data((PH - 1) & 0xFF); data((PH - 1) >> 8);
+    cmd(0x4E); data(0x00);
+    cmd(0x4F); data(0x00); data(0x00);
+    waitIdle(1000);
+}
+
+static void writeRam(uint8_t ramCmd) {
+    cmd(ramCmd);
+    digitalWrite(PIN_DC, HIGH);
+    digitalWrite(PIN_CS, LOW);
+    SPI.writeBytes(fb, sizeof(fb));
+    digitalWrite(PIN_CS, HIGH);
+}
+
+// Deep sleep mode 1: the panel keeps its image RAM, which is what lets a
+// partial refresh work after the ESP32 itself has restarted.
+static void panelSleep() {
+    cmd(0x10); data(0x01);
+}
+
+static long panelFull() {
+    digitalWrite(PIN_RST, HIGH); delay(20);
+    digitalWrite(PIN_RST, LOW);  delay(5);
+    digitalWrite(PIN_RST, HIGH); delay(20);
+    waitIdle(2000);
+    cmd(0x12); delay(10); waitIdle(2000);
+
+    cmd(0x01); data((PH - 1) & 0xFF); data((PH - 1) >> 8); data(0x00);
+    cmd(0x11); data(0x03);
+    cmd(0x3C); data(0x05);
+    cmd(0x21); data(0x00); data(0x80);
+    cmd(0x18); data(0x80);
+    setWindowFull();
+
+    writeRam(0x24);
+    writeRam(0x26);
+    cmd(0x22); data(0xF7);
+    cmd(0x20);
+    delay(10);
+    long took = waitIdle(15000);
+    panelSleep();
+    return took;
+}
+
+static long panelPartial() {
+    digitalWrite(PIN_RST, LOW);  delay(2);
+    digitalWrite(PIN_RST, HIGH); delay(2);
+    waitIdle(2000);
+
+    cmd(0x32);
+    for (size_t i = 0; i < sizeof(LUT_PARTIAL); i++) data(LUT_PARTIAL[i]);
+    waitIdle(1000);
+
+    cmd(0x37);
+    data(0x00); data(0x00); data(0x00); data(0x00); data(0x00);
+    data(0x40); data(0x00); data(0x00); data(0x00); data(0x00);
+    cmd(0x3C); data(0x80);
+    cmd(0x22); data(0xC0);
+    cmd(0x20);
+    waitIdle(2000);
+
+    setWindowFull();
+    writeRam(0x24);
+    cmd(0x22); data(0x0F);
+    cmd(0x20);
+    delay(5);
+    long took = waitIdle(5000);
+    panelSleep();
+    return took;
+}
+
+// ------------------------------------------------------------- drawing --
+// COPY of fisher's drawing code. Keep in step.
+
+static const int LW = 296, LH = 128;
+
+static inline void px(int lx, int ly) {
+    if (lx < 0 || lx >= LW || ly < 0 || ly >= LH) return;
+    int x, y;
+    if (g_rotation == 0) { x = PW - 1 - ly; y = lx; }
+    else                 { x = ly;          y = PH - 1 - lx; }
+    fb[y * ROW_BYTES + x / 8] &= ~(0x80 >> (x & 7));
+}
+
+static void hseg(int x0, int x1, int yc, int half) {
+    for (int dy = -half; dy <= half; dy++)
+        for (int x = x0 + abs(dy); x <= x1 - abs(dy); x++) px(x, yc + dy);
+}
+
+static void vseg(int xc, int y0, int y1, int half) {
+    for (int dx = -half; dx <= half; dx++)
+        for (int y = y0 + abs(dx); y <= y1 - abs(dx); y++) px(xc + dx, y);
+}
+
+static const int DIGIT_W = 65, DIGIT_H = 128, DIGIT_T = 16;
+static const int DIGIT_Y = (LH - DIGIT_H) / 2;
+static const int DIGIT_X[4] = { 0, 71, 160, 231 };
+static const int COLON_X = 148;
+
+static const uint8_t SEG[10] = {
+    0b1111110, 0b0110000, 0b1101101, 0b1111001, 0b0110011,
+    0b1011011, 0b1011111, 0b1110000, 0b1111111, 0b1111011,
+};
+static const uint8_t SEG_DASH = 0b0000001;
+
+static void drawGlyph(int slot, uint8_t s) {
+    const int half = DIGIT_T / 2, gap = 2;
+    const int xl = DIGIT_X[slot] + half, xr = DIGIT_X[slot] + DIGIT_W - 1 - half;
+    const int yt = DIGIT_Y + half,       yb = DIGIT_Y + DIGIT_H - 1 - half;
+    const int ym = (yt + yb) / 2;
+    if (s & 0b1000000) hseg(xl + gap, xr - gap, yt, half);
+    if (s & 0b0100000) vseg(xr, yt + gap, ym - gap, half);
+    if (s & 0b0010000) vseg(xr, ym + gap, yb - gap, half);
+    if (s & 0b0001000) hseg(xl + gap, xr - gap, yb, half);
+    if (s & 0b0000100) vseg(xl, ym + gap, yb - gap, half);
+    if (s & 0b0000010) vseg(xl, yt + gap, ym - gap, half);
+    if (s & 0b0000001) hseg(xl + gap, xr - gap, ym, half);
+}
+
+static void drawColon() {
+    for (int k = -1; k <= 1; k += 2) {
+        int cy = LH / 2 + k * 26;
+        for (int dy = -6; dy <= 6; dy++)
+            for (int dx = -6; dx <= 6; dx++) px(COLON_X + dx, cy + dy);
+    }
+}
+
+// hh < 0 draws --:--
+static void drawTime(int hh, int mm) {
+    memset(fb, 0xFF, sizeof(fb));
+    if (hh < 0) {
+        for (int i = 0; i < 4; i++) drawGlyph(i, SEG_DASH);
+    } else {
+        drawGlyph(0, SEG[hh / 10]);
+        drawGlyph(1, SEG[hh % 10]);
+        drawGlyph(2, SEG[mm / 10]);
+        drawGlyph(3, SEG[mm % 10]);
+    }
+    drawColon();
+}
+
+static void show(int hh, int mm) {
+    int key = (hh < 0) ? -2 : hh * 60 + mm;
+    if (key == g_lastShownMin) return;
+    drawTime(hh, mm);
+    // Full refresh for the first image after a restart, for dashes, when
+    // leaving dashes, and once an hour to clear ghosting.
+    bool full = !g_baseValid || hh < 0 || mm == 0 || g_lastShownMin < 0;
+    g_lastRefreshMs = full ? panelFull() : panelPartial();
+    g_baseValid = true;
+    g_lastShownMin = key;
+    g_updates++;
+    Serial.printf("shown %02d:%02d %s refresh %ld ms\n", hh, mm,
+                  full ? "full" : "partial", g_lastRefreshMs);
+}
+
+// ---------------------------------------------------------------- time --
+
+// Same rule and same arithmetic as fisher's localOffset().
+static long localOffset(time_t utc) {
+    long stdSecs = lroundf(g_tzStdHours * 3600.0f);
+    if (g_dstRule != 1) return stdSecs;
+    time_t stdLocal = utc + stdSecs;
+    struct tm t;
+    gmtime_r(&stdLocal, &t);
+    int month = t.tm_mon + 1, day = t.tm_mday, hour = t.tm_hour;
+    int wdayOfFirst = ((t.tm_wday - (day - 1)) % 7 + 7) % 7;
+    int firstSunday = 1 + (7 - wdayOfFirst) % 7;
+
+    bool dst;
+    if (month < 3 || month > 11)        dst = false;
+    else if (month > 3 && month < 11)   dst = true;
+    else if (month == 3) {
+        int secondSunday = firstSunday + 7;
+        dst = day > secondSunday || (day == secondSunday && hour >= 2);
+    } else {
+        dst = day < firstSunday || (day == firstSunday && hour < 1);
+    }
+    return stdSecs + (dst ? 3600L : 0L);
+}
+
+// ------------------------------------------------------------- stra2us --
+
+static Stra2us g_s2(STRA2US_HOST, STRA2US_PORT, STRA2US_CLIENT_ID,
+                    STRA2US_SECRET_HEX, STRA2US_APP, DEVICE_NAME);
+
+// Same pass as fisher's s2Sync(): read every setting (stopping at the
+// first failure so a dead server cannot hold the radio up), then publish
+// the status line. A failed read leaves the current value alone; only a
+// definite "not set" drops back to the default.
+static void s2Sync() {
+    bool ok = true;
+    double v;
+    Stra2us::Result r;
+    long oldRotation = g_rotation;
+
+    r = g_s2.getNumber("timezone_offset_hours", v);
+    if (r == Stra2us::FOUND) {
+        if (v >= -12.0 && v <= 14.0) g_tzStdHours = (float)v;
+    } else if (r == Stra2us::NOT_SET) {
+        g_tzStdHours = TZ_STD_HOURS_DEFAULT;
+    } else {
+        ok = false;
+    }
+
+    if (ok) {
+        r = g_s2.getNumber("dst_enabled", v);
+        if (r == Stra2us::FOUND) {
+            g_dstRule = ((int)v == 1) ? 1 : 0;
+        } else if (r == Stra2us::NOT_SET) {
+            g_dstRule = DST_RULE_DEFAULT;
+        } else {
+            ok = false;
+        }
+    }
+
+    for (size_t k = 0; ok && k < sizeof(TUNABLES) / sizeof(TUNABLES[0]); k++) {
+        const Tunable& t = TUNABLES[k];
+        r = g_s2.getNumber(t.key, v);
+        if (r == Stra2us::FOUND) {
+            long n = lround(v);
+            if (n >= t.lo && n <= t.hi) *t.value = n;
+        } else if (r == Stra2us::NOT_SET) {
+            *t.value = t.def;
+        } else {
+            ok = false;
+        }
+    }
+
+    if (g_rotation != oldRotation) {
+        g_lastShownMin = -3;
+        g_lastSlot = 0;
+    }
+    char readErr[48];
+    strlcpy(readErr, g_s2.lastError(), sizeof(readErr));
+
+    // sync_ms is how long the radio was up for the PREVIOUS sync (this
+    // one is not over yet): the number that turns sync_interval_s into
+    // a battery cost. wakes counts deep-sleep wakes since the last reset.
+    char hb[400];
+    snprintf(hb, sizeof(hb),
+        "up=%lu wall=%lu fw=marten rssi=%d "
+        "tz=%.2f dst=%ld drift_s=%ld updates=%lu refresh_ms=%ld cfg=%s "
+        "sync_s=%ld redraw_s=%ld offset_s=%ld advance_s=%ld rot=%ld awake_s=%ld "
+        "wakes=%lu sync_ms=%ld",
+        (unsigned long)(millis() / 1000), (unsigned long)time(nullptr),
+        (int)WiFi.RSSI(),
+        localOffset(time(nullptr)) / 3600.0f, g_dstRule,
+        g_lastDriftS, (unsigned long)g_updates, g_lastRefreshMs, ok ? "ok" : "stale",
+        g_syncIntervalS, g_redrawPeriodS, g_redrawOffsetS, g_timeAdvanceS,
+        g_rotation, g_bootAwakeS, (unsigned long)g_wakes, g_lastSyncMs);
+    int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb);
+
+    if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
+    else if (st != 200) snprintf(g_s2Status, sizeof(g_s2Status), "pub:%s", g_s2.lastError());
+    else                strlcpy(g_s2Status, "ok", sizeof(g_s2Status));
+    Serial.printf("stra2us: %s tz=%.2f dst=%ld\n", g_s2Status, g_tzStdHours, g_dstRule);
+}
+
+// ---------------------------------------------------------------- sync --
+
+// Radio up, time from NTP, Stra2us pass, radio down.
+//
+// The SNTP status is reset first and then polled, rather than just
+// checking that the clock "looks set": after the first sync the clock
+// always looks set, and the point of later syncs is to correct it.
+// drift_s is how far the sleeping clock had wandered since the last sync
+// (positive = it ran fast).
+static void doSync() {
+    unsigned long m0 = millis();
+    bool hadTime = timeValid();
+    time_t before = time(nullptr);
+    g_lastSyncTry = hadTime ? (int64_t)before : 0;
+
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    while (WiFi.status() != WL_CONNECTED && millis() - m0 < 20000) delay(50);
+
+    if (WiFi.status() == WL_CONNECTED) {
+        sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
+        configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+        unsigned long n0 = millis();
+        bool synced = false;
+        while (millis() - n0 < 15000) {
+            if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) { synced = true; break; }
+            delay(50);
+        }
+        if (synced) {
+            if (hadTime) {
+                long expected = (long)before + (long)((millis() - m0) / 1000);
+                g_lastDriftS = expected - (long)time(nullptr);
+            }
+            g_lastSync = (int64_t)time(nullptr);
+            g_lastSyncTry = g_lastSync;
+            s2Sync();
+        } else {
+            strlcpy(g_s2Status, "no_ntp", sizeof(g_s2Status));
+            Serial.println("sync: NTP did not answer");
+        }
+    } else {
+        strlcpy(g_s2Status, "no_wifi", sizeof(g_s2Status));
+        Serial.println("sync: Wi-Fi did not connect");
+    }
+
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    g_lastSyncMs = (long)(millis() - m0);
+    Serial.printf("sync took %ld ms\n", g_lastSyncMs);
+}
+
+static bool syncDue() {
+    int64_t now = (int64_t)time(nullptr);
+    return now - g_lastSync >= g_syncIntervalS &&
+           now - g_lastSyncTry >= g_syncRetryS;
+}
+
+// --------------------------------------------------------------- sleep --
+
+// Deep sleep until `secs` from now. Never returns: the next thing that
+// runs is setup(), from the top.
+//
+// CS and RST are latched high first. In deep sleep the GPIOs stop being
+// driven, and a floating CS or RST next to a clock line is an invitation
+// for the panel's controller to see garbage or a reset. The hold keeps
+// them where they are; setup() releases it.
+static void sleepFor(long secs) {
+    if (secs < 1) secs = 1;
+    digitalWrite(PIN_CS, HIGH);
+    digitalWrite(PIN_RST, HIGH);
+    gpio_hold_en((gpio_num_t)PIN_CS);
+    gpio_hold_en((gpio_num_t)PIN_RST);
+    Serial.flush();
+    esp_sleep_enable_timer_wakeup((uint64_t)secs * 1000000ULL);
+    esp_deep_sleep_start();
+}
+
+// ----------------------------------------------------------- lifecycle --
+
+void setup() {
+    // A timer wake is the normal once-per-redraw restart. Anything else
+    // (power-up, RESET, a crash) is a cold boot: RTC memory has just been
+    // re-initialised, so there is no time, no settings and no known image.
+    bool cold = esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER;
+    if (!cold) g_wakes++;
+
+    Serial.begin(115200);
+    // With no USB host attached, writes to the USB serial port would
+    // otherwise wait for one; on battery that wastes time on every wake.
+    Serial.setTxTimeoutMs(0);
+
+    gpio_hold_dis((gpio_num_t)PIN_CS);
+    gpio_hold_dis((gpio_num_t)PIN_RST);
+    pinMode(PIN_CS, OUTPUT);   digitalWrite(PIN_CS, HIGH);
+    pinMode(PIN_DC, OUTPUT);   digitalWrite(PIN_DC, HIGH);
+    pinMode(PIN_RST, OUTPUT);  digitalWrite(PIN_RST, HIGH);
+    pinMode(PIN_BUSY, INPUT_PULLDOWN);
+    SPI.begin(PIN_SCK, -1, PIN_MOSI, -1);
+    SPI.setFrequency(2000000);
+
+    if (cold) {
+        Serial.println("atomichron marten: cold boot");
+        show(-1, 0);            // --:-- until the time is known
+    }
+
+    if (!timeValid() || syncDue()) doSync();
+
+    // No time at all (first boot with no Wi-Fi): dashes stay up, and we
+    // come back to try again after the retry interval. The awake window
+    // is honoured first so a mis-typed Wi-Fi password can still be fixed
+    // by reflashing.
+    if (!timeValid()) {
+        show(-1, 0);
+        while (cold && millis() < (unsigned long)g_bootAwakeS * 1000UL) delay(200);
+        sleepFor(g_syncRetryS);
+    }
+
+    for (;;) {
+        time_t now = time(nullptr);
+        long phase = g_redrawOffsetS % g_redrawPeriodS;
+        time_t slot = ((now - phase) / g_redrawPeriodS) * g_redrawPeriodS + phase;
+
+        if ((int64_t)slot != g_lastSlot) {
+            g_lastSlot = (int64_t)slot;
+            bool trusted = ((int64_t)now - g_lastSync) < g_syncStaleS;
+            if (trusted) {
+                time_t shown = slot + g_timeAdvanceS;
+                time_t local = shown + localOffset(shown);
+                struct tm t;
+                gmtime_r(&local, &t);
+                show(t.tm_hour, t.tm_min);
+            } else {
+                show(-1, 0);
+            }
+        }
+
+        // Reflash window after a cold boot: stay awake, USB stays up.
+        if (cold && millis() < (unsigned long)g_bootAwakeS * 1000UL) {
+            delay(200);
+            continue;
+        }
+
+        if (syncDue()) doSync();
+
+        // The RC-timed sleep can end a second or so early. Then the slot
+        // has not changed yet; a short wait is cheaper than another full
+        // sleep-and-restart cycle.
+        long secs = (long)(slot + g_redrawPeriodS) - (long)time(nullptr);
+        if (secs > 2) sleepFor(secs);
+        delay(100);
+    }
+}
+
+void loop() {}
