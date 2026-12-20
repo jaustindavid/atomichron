@@ -64,6 +64,9 @@ static const long SYNC_STALE_S    = 3 * 86400;  // older than this: show --:--
 // every 90 s wake and flatten the pack in a few days.
 static const long SYNC_RETRY_S    = 30 * 60;
 static const unsigned long BOOT_AWAKE_MS = 120000;
+// How long the battery readout stays up after a boot before the time (or
+// --:--) replaces it.
+static const unsigned long BOOT_VOLTS_MS = 8000;
 // Battery shutdown. At or below VBAT_STOP on two redraws in a row the
 // clock shows "bAtt" and hibernates until RESET is pressed; it then only
 // resumes if the pack reads VBAT_RESUME or more.
@@ -300,6 +303,21 @@ static void drawColon() {
     }
 }
 
+// Battery readout shown at boot: "b3.96". The leading b and the single
+// low dot (not a colon) are there so it cannot be mistaken for a time.
+static void drawVolts(float v) {
+    int cv = (int)(v * 100.0f + 0.5f);
+    if (cv < 0) cv = 0;
+    if (cv > 999) cv = 999;
+    memset(fb, 0xFF, sizeof(fb));
+    drawGlyph(0, SEG_BATT[0]);
+    drawGlyph(1, SEG[cv / 100]);
+    drawGlyph(2, SEG[(cv / 10) % 10]);
+    drawGlyph(3, SEG[cv % 10]);
+    for (int dy = -6; dy <= 6; dy++)
+        for (int dx = -6; dx <= 6; dx++) px(COLON_X + dx, LH - 9 + dy);
+}
+
 // hh < 0 draws --:--
 static void drawTime(int hh, int mm) {
     memset(fb, 0xFF, sizeof(fb));
@@ -353,6 +371,7 @@ static unsigned long g_updates = 0;
 static long   g_lastDriftS  = 0;
 static long   g_lastRefreshMs = 0;
 static int    g_lowCount    = 0;        // consecutive redraws at/below VBAT_STOP
+static float  g_bootVbat    = 0;        // resting voltage, read before the radio
 
 // LI+ is wired to an internal ADC channel scaled 0-4095 = 0-5 V (divisor
 // from Particle's Photon 2 datasheet). Reads a little low under load.
@@ -368,6 +387,17 @@ static void goOffline() {
     waitFor(Particle.disconnected, 5000);
     WiFi.off();
     g_online = false;
+}
+
+// One status line to the owner's Particle account. Particle does not
+// store events, so this is only seen by something listening at the time
+// (`particle subscribe atomichron/status`); Stra2us will replace it.
+// vbat here is read with the radio on, so it sits a little below the
+// resting value used for the shutdown decision.
+static void publishStatus() {
+    Particle.publish("atomichron/status", String::format(
+        "vbat=%.2f boot_vbat=%.2f drift_s=%ld updates=%lu refresh_ms=%ld",
+        readVbat(), g_bootVbat, g_lastDriftS, g_updates, g_lastRefreshMs));
 }
 
 // Bring Wi-Fi up, let the cloud correct the RTC, report, and go dark
@@ -389,9 +419,7 @@ static void doSync() {
             g_lastDriftS = expected - (long)Time.now();
             g_lastSync = Time.now();
         }
-        Particle.publish("atomichron/status", String::format(
-            "vbat=%.2f drift_s=%ld updates=%lu refresh_ms=%ld",
-            readVbat(), g_lastDriftS, g_updates, g_lastRefreshMs));
+        publishStatus();
         delay(2000);        // let the publish leave before the radio drops
     }
     goOffline();
@@ -403,7 +431,8 @@ static void show(int hh, int mm) {
     drawTime(hh, mm);
     // Full refresh for the first image, for dashes, and once an hour (the
     // :00 redraw) to clear the ghosting partial refreshes build up.
-    bool full = !g_baseValid || hh < 0 || mm == 0 || g_lastShownMin == -2;
+    // (g_lastShownMin < 0 covers leaving the dashes or the boot readout.)
+    bool full = !g_baseValid || hh < 0 || mm == 0 || g_lastShownMin < 0;
     g_lastRefreshMs = full ? panelFull() : panelPartial();
     g_baseValid = true;
     g_lastShownMin = key;
@@ -449,25 +478,45 @@ void setup() {
 
     // Read the battery before the radio comes up, while it is at rest.
     g_online = false;
+    g_bootVbat = readVbat();
     uint32_t latch = 0;
     EEPROM.get(LATCH_ADDR, latch);
     if (latch == LATCH_MAGIC) {
-        if (readVbat() < VBAT_RESUME) stopForBattery();     // never returns
+        if (g_bootVbat < VBAT_RESUME) stopForBattery();     // never returns
         latch = 0;
         EEPROM.put(LATCH_ADDR, latch);
     }
 
+    // Readable for the BOOT_AWAKE_MS after a RESET:
+    //   particle get felix_fisher vbat
+    Particle.variable("vbat", [] { return (double)readVbat(); });
+
     Particle.connect();
     g_online = true;
-    show(-1, 0);            // --:-- until the time is known
+
+    // Press RESET, read the battery off the glass: no tools needed.
+    drawVolts(g_bootVbat);
+    g_lastRefreshMs = panelFull();
+    g_baseValid = true;
+    g_lastShownMin = -3;    // "something other than a time is on screen"
 }
 
 void loop() {
+    // Leave the battery readout up long enough to be read.
+    if (millis() < BOOT_VOLTS_MS) {
+        delay(100);
+        return;
+    }
+
     if (!g_timeKnown) {
         if (Particle.connected() && Time.isValid()) {
             g_timeKnown = true;
             g_lastSync = Time.now();
+            publishStatus();
         } else {
+            // Still no time: replace the readout with --:-- so a stuck
+            // "b3.52" is never left on the wall looking like a clock.
+            show(-1, 0);
             delay(200);
             return;
         }
