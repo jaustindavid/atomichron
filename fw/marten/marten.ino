@@ -90,6 +90,7 @@ RTC_DATA_ATTR static long g_syncStaleS    = 3 * 86400;
 RTC_DATA_ATTR static long g_syncRetryS    = 30 * 60;
 RTC_DATA_ATTR static long g_bootAwakeS    = 120;
 RTC_DATA_ATTR static long g_rotation      = 0;
+RTC_DATA_ATTR static long g_fullRefreshS  = 3600;
 
 struct Tunable { const char* key; long* value; long def; long lo; long hi; };
 static const Tunable TUNABLES[] = {
@@ -101,6 +102,7 @@ static const Tunable TUNABLES[] = {
     { "sync_retry_s",     &g_syncRetryS,    30 * 60,   60,   6 * 3600 },
     { "boot_awake_s",     &g_bootAwakeS,    120,       30,   3600 },
     { "display_rotation", &g_rotation,      0,         0,    1 },
+    { "full_refresh_s",   &g_fullRefreshS,  3600,      300,  86400 },
 };
 
 RTC_DATA_ATTR static int64_t  g_lastSync     = 0;
@@ -108,6 +110,7 @@ RTC_DATA_ATTR static int64_t  g_lastSyncTry  = 0;
 RTC_DATA_ATTR static int64_t  g_lastSlot     = 0;
 RTC_DATA_ATTR static int      g_lastShownMin = -1;   // -2 = dashes on screen
 RTC_DATA_ATTR static bool     g_baseValid    = false;
+RTC_DATA_ATTR static long     g_lastFullBucket = -1;  // see show()
 RTC_DATA_ATTR static uint32_t g_updates      = 0;
 RTC_DATA_ATTR static uint32_t g_wakes        = 0;
 RTC_DATA_ATTR static long     g_lastDriftS   = 0;
@@ -315,13 +318,21 @@ static void drawTime(int hh, int mm) {
     drawColon();
 }
 
-static void show(int hh, int mm) {
+static void show(int hh, int mm, long bucket = -1) {
     int key = (hh < 0) ? -2 : hh * 60 + mm;
     if (key == g_lastShownMin) return;
     drawTime(hh, mm);
-    // Full refresh for the first image after a restart, for dashes, when
-    // leaving dashes, and once an hour to clear ghosting.
-    bool full = !g_baseValid || hh < 0 || mm == 0 || g_lastShownMin < 0;
+    // Full refresh (the flashing kind) for the first image, for dashes,
+    // when leaving dashes or the boot readout, and whenever the shown
+    // time has crossed into a new full_refresh_s bucket since the last
+    // one — by default, the first update of each hour. Buckets are cut
+    // from LOCAL shown time, so 3600 means "on the hour" and 86400 means
+    // "at midnight". This replaced "when the minute is :00", which never
+    // fired on a schedule that happens to skip :00 and so let ghosting
+    // build up without limit.
+    bool full = !g_baseValid || hh < 0 || g_lastShownMin < 0 ||
+                bucket != g_lastFullBucket;
+    if (full && hh >= 0) g_lastFullBucket = bucket;
     g_lastRefreshMs = full ? panelFull() : panelPartial();
     g_baseValid = true;
     g_lastShownMin = key;
@@ -417,14 +428,14 @@ static void s2Sync() {
     snprintf(hb, sizeof(hb),
         "up=%lu wall=%lu fw=marten rssi=%d "
         "tz=%.2f dst=%ld drift_s=%ld updates=%lu refresh_ms=%ld cfg=%s "
-        "sync_s=%ld redraw_s=%ld offset_s=%ld advance_s=%ld rot=%ld awake_s=%ld "
+        "sync_s=%ld redraw_s=%ld offset_s=%ld advance_s=%ld rot=%ld awake_s=%ld full_s=%ld "
         "wakes=%lu sync_ms=%ld",
         (unsigned long)(millis() / 1000), (unsigned long)time(nullptr),
         (int)WiFi.RSSI(),
         localOffset(time(nullptr)) / 3600.0f, g_dstRule,
         g_lastDriftS, (unsigned long)g_updates, g_lastRefreshMs, ok ? "ok" : "stale",
         g_syncIntervalS, g_redrawPeriodS, g_redrawOffsetS, g_timeAdvanceS,
-        g_rotation, g_bootAwakeS, (unsigned long)g_wakes, g_lastSyncMs);
+        g_rotation, g_bootAwakeS, g_fullRefreshS, (unsigned long)g_wakes, g_lastSyncMs);
     int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb);
 
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
@@ -563,7 +574,7 @@ void setup() {
                 time_t local = shown + localOffset(shown);
                 struct tm t;
                 gmtime_r(&local, &t);
-                show(t.tm_hour, t.tm_min);
+                show(t.tm_hour, t.tm_min, (long)(local / g_fullRefreshS));
             } else {
                 show(-1, 0);
             }

@@ -152,6 +152,23 @@ vars:
       Which way up the display is drawn. Set per device, to suit how its
       panel is mounted.
 
+  full_refresh_s:
+    type: int
+    default: 3600
+    scope: [app, device]
+    range: [300, 86400]
+    help: |
+      How often the panel gets a full refresh: the slow one that flashes
+      black and white for a few seconds and clears the faint ghosting
+      that ordinary updates leave behind. It runs on the first update
+      after the shown time crosses a multiple of this many seconds of
+      local time, so 3600 = on the hour, 1800 = on the hour and half
+      hour, 86400 = once a day at midnight.
+
+      More often = a cleaner display but more flashing, more battery and
+      more panel wear. Raise it if hourly flashing is annoying and the
+      display still looks clean.
+
   boot_awake_s:
     type: int
     default: 120
