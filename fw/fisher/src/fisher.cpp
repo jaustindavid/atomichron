@@ -238,11 +238,13 @@ static void vseg(int xc, int y0, int y1, int half) {
         for (int y = y0 + abs(dx); y <= y1 - abs(dx); y++) px(xc + dx, y);
 }
 
-// Layout on the 296x128 canvas: four 56x104 digits, a 36-wide colon
-// channel in the middle, 8 px side margins.
-static const int DIGIT_W = 56, DIGIT_H = 104, DIGIT_T = 14;
+// Layout on the 296x128 canvas, sized to nearly fill the glass: four
+// 64x122 digits, 6 px between the digits of a pair, a 24-wide colon
+// channel in the middle, 2 px side margins and 3 px top and bottom.
+// (The first cut was 56x104 with 8-12 px margins; it read as small.)
+static const int DIGIT_W = 64, DIGIT_H = 122, DIGIT_T = 16;
 static const int DIGIT_Y = (LH - DIGIT_H) / 2;
-static const int DIGIT_X[4] = { 8, 74, 166, 232 };
+static const int DIGIT_X[4] = { 2, 72, 160, 230 };
 static const int COLON_X = 148;
 
 //                                 a b c d e f g  (bit 6 .. bit 0)
@@ -268,7 +270,7 @@ static void drawGlyph(int slot, uint8_t s) {
 
 static void drawColon() {
     for (int k = -1; k <= 1; k += 2) {
-        int cy = LH / 2 + k * 22;
+        int cy = LH / 2 + k * 26;
         for (int dy = -6; dy <= 6; dy++)
             for (int dx = -6; dx <= 6; dx++) px(COLON_X + dx, cy + dy);
     }
