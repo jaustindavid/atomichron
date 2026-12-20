@@ -16,7 +16,7 @@
 // AHEAD of the moment it is drawn. With the redraws on a fixed grid this
 // makes the shown minute always either correct or one minute fast, never
 // behind. The price is that one minute in three is never shown at all.
-// GRID_PHASE_S picks WHICH minutes are skipped: at 30, redraws land at
+// The redraw offset picks WHICH minutes are skipped: at 30, redraws land at
 // hh:mm:30 and hh:mm:00 alternately and the shown minutes are those with
 // (minute % 3) of 0 or 1 — so :00, :15, :30 and :45 all appear (each
 // arriving 30 s early). At phase 0 the clock would never show a round
@@ -27,12 +27,12 @@
 // ULP (not HIBERNATE) because it resumes where it left off with RAM
 // intact; HIBERNATE draws less while asleep but every wake is a full
 // Device OS boot, which costs far more than it saves at one wake per
-// 90 s. Wi-Fi comes up only every SYNC_INTERVAL_S to correct the RTC and
+// 90 s. Wi-Fi comes up only every sync interval to correct the RTC and
 // publish a status line (battery volts, measured RTC drift).
 //
 // --- Reflashing a sleeping clock --------------------------------------
 // Asleep, the board is unreachable. Press RESET: for the first
-// BOOT_AWAKE_MS after any boot it stays awake and cloud-connected, so
+// two minutes (boot_awake_s) after any boot it stays awake and cloud-connected, so
 // `particle flash felix_fisher ...` works in that window.
 //
 // --- Never wrong-but-plausible ----------------------------------------
@@ -69,16 +69,41 @@ static const int   DST_RULE_DEFAULT     = 1;
 static float g_tzStdHours = TZ_STD_HOURS_DEFAULT;
 static int   g_dstRule    = DST_RULE_DEFAULT;
 
-static const long GRID_S         = 90;      // redraw period
-static const long GRID_PHASE_S   = 30;      // see header: keeps :00/:15/:30/:45
-static const long LEAD_S         = 60;      // shown time runs this far ahead
-static const long SYNC_INTERVAL_S = 6 * 3600;
-static const long SYNC_STALE_S    = 3 * 86400;  // older than this: show --:--
-// After a failed sync, wait this long before trying again. Without it a
-// clock that has lost its Wi-Fi would spend 45 s with the radio on at
-// every 90 s wake and flatten the pack in a few days.
-static const long SYNC_RETRY_S    = 30 * 60;
-static const unsigned long BOOT_AWAKE_MS = 120000;
+// Live-tunable settings. Each has a Stra2us key of the same meaning (see
+// atomichron.s2s.yaml); the value here is the fallback used until Stra2us
+// answers and whenever the key is unset. They are re-read at every sync,
+// so a change lands within one sync interval, or at once on RESET.
+static long g_redrawPeriodS = 90;       // redraw_period_s
+static long g_redrawOffsetS = 30;       // redraw_offset_s: see header, keeps :00/:15/:30/:45
+static long g_timeAdvanceS  = 60;       // time_advance_s: shown time runs this far ahead
+static long g_syncIntervalS = 6 * 3600; // sync_interval_s
+static long g_syncStaleS    = 3 * 86400;// sync_stale_s: older than this, show --:--
+// sync_retry_s: after a failed sync, wait this long before trying again.
+// Without it a clock that has lost its Wi-Fi would spend 45 s with the
+// radio on at every 90 s wake and flatten the pack in a few days.
+static long g_syncRetryS    = 30 * 60;
+static long g_bootAwakeS    = 120;      // boot_awake_s: reflash window after a boot
+// display_rotation: 0 or 1 (turned 180 degrees). Which way up landscape
+// is depends on how the module is mounted.
+static long g_rotation      = 0;
+
+// The limits are a safety net, not policy: they keep a typo on the server
+// from doing something hard to recover from. In particular boot_awake_s
+// cannot go below 30, because that window is the only way to reflash a
+// battery clock, and sync_interval_s cannot exceed a day, because a clock
+// only hears about its next setting change at its next sync. A value
+// outside its limits is ignored and the current one kept.
+struct Tunable { const char* key; long* value; long def; long lo; long hi; };
+static const Tunable TUNABLES[] = {
+    { "redraw_period_s",  &g_redrawPeriodS, 90,        30,   3600 },
+    { "redraw_offset_s",  &g_redrawOffsetS, 30,        0,    3599 },
+    { "time_advance_s",   &g_timeAdvanceS,  60,        0,    600 },
+    { "sync_interval_s",  &g_syncIntervalS, 6 * 3600,  600,  86400 },
+    { "sync_stale_s",     &g_syncStaleS,    3 * 86400, 3600, 30 * 86400 },
+    { "sync_retry_s",     &g_syncRetryS,    30 * 60,   60,   6 * 3600 },
+    { "boot_awake_s",     &g_bootAwakeS,    120,       30,   3600 },
+    { "display_rotation", &g_rotation,      0,         0,    1 },
+};
 // How long the battery readout stays up after a boot before the time (or
 // --:--) replaces it.
 static const unsigned long BOOT_VOLTS_MS = 8000;
@@ -88,7 +113,7 @@ static const unsigned long BOOT_VOLTS_MS = 8000;
 //  - 3.50 V stop: the Photon 2's battery input is only specified down to
 //    3.6 V, and the real danger is Wi-Fi — its current spikes on a weak
 //    pack cause a brownout restart, every restart holds the radio on for
-//    BOOT_AWAKE_MS, and that loop finishes the battery off. Roughly 10%
+//    the boot-awake window, and that loop finishes the battery off. Roughly 10%
 //    of a lithium-ion cell is left at 3.5 V, and leaving it there is
 //    kind to the cell.
 //  - 3.90 V resume: a resting cell creeps back up on its own, so without
@@ -103,10 +128,6 @@ static const float VBAT_RESUME   = 3.90f;
 // the stopped state — a handful of writes over the clock's life.
 static const int      LATCH_ADDR  = 0;
 static const uint32_t LATCH_MAGIC = 0xBA77DEADu;
-
-// Which way up landscape is depends on how the module is mounted. If the
-// time appears upside down, flip this.
-static const bool ROTATE_180 = false;
 
 static const pin_t PIN_CS   = S3;
 static const pin_t PIN_DC   = S4;
@@ -261,7 +282,7 @@ static const int LW = 296, LH = 128;        // landscape canvas
 static inline void px(int lx, int ly) {     // set one landscape pixel black
     if (lx < 0 || lx >= LW || ly < 0 || ly >= LH) return;
     int x, y;
-    if (!ROTATE_180) { x = PW - 1 - ly; y = lx; }
+    if (g_rotation == 0) { x = PW - 1 - ly; y = lx; }
     else             { x = ly;          y = PH - 1 - lx; }
     fb[y * ROW_BYTES + x / 8] &= ~(0x80 >> (x & 7));
 }
@@ -436,8 +457,15 @@ static Stra2us g_s2(STRA2US_HOST, STRA2US_PORT, STRA2US_CLIENT_ID,
 static void s2Sync() {
     bool ok = true;
     double v;
+    Stra2us::Result r;
+    long oldRotation = g_rotation;
 
-    Stra2us::Result r = g_s2.getNumber("timezone_offset_hours", v);
+    // Stop at the first read that gets no trustworthy answer. Each failed
+    // read costs a multi-second timeout and there are up to twenty of
+    // them; with the server down, pressing on would hold the radio up for
+    // a couple of minutes at every sync. Whatever was not read keeps its
+    // current value.
+    r = g_s2.getNumber("timezone_offset_hours", v);
     if (r == Stra2us::FOUND) {
         if (v >= -12.0 && v <= 14.0) g_tzStdHours = (float)v;
     } else if (r == Stra2us::NOT_SET) {
@@ -446,27 +474,54 @@ static void s2Sync() {
         ok = false;
     }
 
-    r = g_s2.getNumber("dst_enabled", v);
-    if (r == Stra2us::FOUND) {
-        g_dstRule = ((int)v == 1) ? 1 : 0;
-    } else if (r == Stra2us::NOT_SET) {
-        g_dstRule = DST_RULE_DEFAULT;
-    } else {
-        ok = false;
+    if (ok) {
+        r = g_s2.getNumber("dst_enabled", v);
+        if (r == Stra2us::FOUND) {
+            g_dstRule = ((int)v == 1) ? 1 : 0;
+        } else if (r == Stra2us::NOT_SET) {
+            g_dstRule = DST_RULE_DEFAULT;
+        } else {
+            ok = false;
+        }
+    }
+
+    for (size_t k = 0; ok && k < sizeof(TUNABLES) / sizeof(TUNABLES[0]); k++) {
+        const Tunable& t = TUNABLES[k];
+        r = g_s2.getNumber(t.key, v);
+        if (r == Stra2us::FOUND) {
+            long n = lround(v);
+            if (n >= t.lo && n <= t.hi) *t.value = n;
+        } else if (r == Stra2us::NOT_SET) {
+            *t.value = t.def;
+        } else {
+            ok = false;
+        }
+    }
+
+    // A rotation change must repaint even if the minute has not changed.
+    if (g_rotation != oldRotation) {
+        g_lastShownMin = -3;
+        g_lastSlot = 0;
     }
     char readErr[48];
     strlcpy(readErr, g_s2.lastError(), sizeof(readErr));
 
     // tz= is the offset in effect right now, DST included, so a wrong
     // setting is visible from the server side.
-    char hb[256];
+    // The settings in effect are echoed back (sync / redraw period,
+    // offset, advance / rotation / awake) so the server-side view shows
+    // what the clock is actually running with, not just what was asked.
+    char hb[400];
     snprintf(hb, sizeof(hb),
         "up=%lu wall=%lu fw=fisher vbat=%.2f boot_vbat=%.2f rssi=%d "
-        "tz=%.2f dst=%d drift_s=%ld updates=%lu refresh_ms=%ld cfg=%s",
+        "tz=%.2f dst=%d drift_s=%ld updates=%lu refresh_ms=%ld cfg=%s "
+        "sync_s=%ld redraw_s=%ld offset_s=%ld advance_s=%ld rot=%ld awake_s=%ld",
         (unsigned long)System.uptime(), (unsigned long)Time.now(),
         readVbat(), g_bootVbat, (int)WiFi.RSSI(),
         localOffset(Time.now()) / 3600.0f, g_dstRule,
-        g_lastDriftS, g_updates, g_lastRefreshMs, ok ? "ok" : "stale");
+        g_lastDriftS, g_updates, g_lastRefreshMs, ok ? "ok" : "stale",
+        g_syncIntervalS, g_redrawPeriodS, g_redrawOffsetS, g_timeAdvanceS,
+        g_rotation, g_bootAwakeS);
     int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb);
 
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
@@ -567,7 +622,7 @@ void setup() {
         EEPROM.put(LATCH_ADDR, latch);
     }
 
-    // Readable for the BOOT_AWAKE_MS after a RESET:
+    // Readable during the boot-awake window after a RESET:
     //   particle get felix_fisher vbat
     Particle.variable("vbat", [] { return (double)readVbat(); });
     // Outcome of the last Stra2us pass ("ok", "read:<why>", "pub:<why>",
@@ -608,7 +663,10 @@ void loop() {
 
     time_t now = Time.now();
     // Most recent grid instant at or before now.
-    time_t slot = ((now - GRID_PHASE_S) / GRID_S) * GRID_S + GRID_PHASE_S;
+    // The offset is taken modulo the period so the two can be changed on
+    // the server independently without ever producing a nonsense grid.
+    long phase = g_redrawOffsetS % g_redrawPeriodS;
+    time_t slot = ((now - phase) / g_redrawPeriodS) * g_redrawPeriodS + phase;
 
     if (slot != g_lastSlot) {
         g_lastSlot = slot;
@@ -622,9 +680,9 @@ void loop() {
                 stopForBattery();                           // never returns
             }
         }
-        bool trusted = (now - g_lastSync) < SYNC_STALE_S;
+        bool trusted = (now - g_lastSync) < g_syncStaleS;
         if (trusted) {
-            time_t shown = slot + LEAD_S;
+            time_t shown = slot + g_timeAdvanceS;
             time_t local = shown + localOffset(shown);
             struct tm t;
             gmtime_r(&local, &t);
@@ -635,16 +693,16 @@ void loop() {
     }
 
     // Reflash window after boot: stay awake and connected.
-    if (millis() < BOOT_AWAKE_MS) {
+    if (millis() < (unsigned long)g_bootAwakeS * 1000UL) {
         delay(100);
         return;
     }
 
     if (g_online) goOffline();
-    if (Time.now() - g_lastSync >= SYNC_INTERVAL_S &&
-        Time.now() - g_lastSyncTry >= SYNC_RETRY_S) doSync();
+    if (Time.now() - g_lastSync >= g_syncIntervalS &&
+        Time.now() - g_lastSyncTry >= g_syncRetryS) doSync();
 
-    long secs = (long)(slot + GRID_S) - (long)Time.now();
+    long secs = (long)(slot + g_redrawPeriodS) - (long)Time.now();
     if (secs > 1) {
         SystemSleepConfiguration cfg;
         cfg.mode(SystemSleepMode::ULTRA_LOW_POWER)

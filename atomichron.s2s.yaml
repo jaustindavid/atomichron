@@ -65,3 +65,99 @@ vars:
       `US` (1): adds one hour from the second Sunday of March to the
       first Sunday of November, changing at 02:00 local. The status
       line's `tz=` field shows the offset actually in effect.
+
+  # ---- Schedule and behaviour (fisher clocks) -------------------------
+  # No `label:` on these, so they stay out of the customer-facing view.
+  # A clock re-reads everything at each sync, so a change takes up to one
+  # `sync_interval_s` to land, or a press of RESET to apply at once.
+  # Each has a safe range enforced by the firmware; a value outside it is
+  # ignored and the clock keeps what it had.
+
+  sync_interval_s:
+    type: int
+    default: 21600
+    scope: [app, device]
+    range: [600, 86400]
+    help: |
+      Seconds between syncs. At a sync the clock turns Wi-Fi on, corrects
+      its time, reads these settings, publishes its status line and turns
+      Wi-Fi off again. Shorter = fresher monitoring and faster setting
+      changes; longer = better battery life.
+
+      If you change this, change `heartbeat_interval_seconds` at the top
+      of the catalog to match, or the app view will show clocks as
+      offline.
+
+  sync_retry_s:
+    type: int
+    default: 1800
+    scope: [app, device]
+    range: [60, 21600]
+    help: |
+      After a sync fails (no Wi-Fi, no cloud), seconds to wait before
+      trying again. Each attempt holds the radio on for up to 45 s, so a
+      small value drains the battery of a clock that has lost its Wi-Fi.
+
+  sync_stale_s:
+    type: int
+    default: 259200
+    scope: [app, device]
+    range: [3600, 2592000]
+    help: |
+      If no sync has succeeded for this many seconds the clock shows
+      --:-- instead of a time it can no longer vouch for.
+
+  redraw_period_s:
+    type: int
+    default: 90
+    scope: [app, device]
+    range: [30, 3600]
+    help: |
+      Seconds between display updates. Fewer updates = less battery and
+      less wear on the panel.
+
+      The defaults (period 90, offset 30, advance 60) are a matched set:
+      with them the shown minute is always correct or one minute fast,
+      never behind, and :00/:15/:30/:45 are always shown. Other
+      combinations are allowed but do not all have that property; 60/0/0
+      is a plain once-a-minute clock.
+
+  redraw_offset_s:
+    type: int
+    default: 30
+    scope: [app, device]
+    range: [0, 3599]
+    help: |
+      Shifts the update grid by this many seconds past the minute. Used
+      modulo `redraw_period_s`. With a 90 s period it decides which
+      minutes are skipped: 30 keeps the quarter hours.
+
+  time_advance_s:
+    type: int
+    default: 60
+    scope: [app, device]
+    range: [0, 600]
+    help: |
+      How many seconds ahead of the real time the display runs at the
+      moment it is drawn.
+
+  display_rotation:
+    type: int
+    default: 0
+    scope: [app, device]
+    enum:
+      - {value: 0, label: "normal"}
+      - {value: 1, label: "turned 180 degrees"}
+    help: |
+      Which way up the display is drawn. Set per device, to suit how its
+      panel is mounted.
+
+  boot_awake_s:
+    type: int
+    default: 120
+    scope: [app, device]
+    range: [30, 3600]
+    help: |
+      Seconds the clock stays awake and connected after a boot. This is
+      the only window in which a battery clock can be reflashed or its
+      cloud variables read: press RESET, then act within this time.
