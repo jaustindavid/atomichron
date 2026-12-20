@@ -107,6 +107,27 @@ faceplate. Only the minutes-ones digit updates every minute.
 - Measure the module's standby current; switch its power from a GPIO if
   the breakout leaks.
 
+## Device naming
+
+Clocks are named `<name>_<animal>`, alliterative, like the critterchron
+raccoons and tanuki. The animal says what the clock is built on:
+
+- **fisher** — Photon-based (first: `felix_fisher`)
+- **marten** — ESP-based
+
+## Firmware in this repo
+
+- `fw/fisher/` — battery e-paper clock on a Photon 2: one 2.9" panel in
+  landscape showing HH:MM, redrawn every 90 s and running up to a minute
+  fast by design. The header comment explains the schedule.
+- `proto/digit/` — one big digit on one panel, for judging proportions.
+- `proto/hand/` — 28BYJ-48 stepper test for the 24-hour hand, with a
+  battery-voltage reading.
+
+Build and flash, e.g.: `particle compile p2 fw/fisher --saveTo fisher.bin`
+then `particle flash --local fisher.bin` (USB) or
+`particle flash <device> fisher.bin` (Wi-Fi, device must be awake).
+
 ## First prototype
 
 Two 2.9" panels driven from a Photon 2, to prove the display code:

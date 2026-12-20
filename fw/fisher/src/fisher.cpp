@@ -1,0 +1,453 @@
+// atomichron "fisher" — battery e-paper clock on a Photon 2.
+//
+// One Waveshare 2.9" module (296x128, SSD1680 "V2" panel) in landscape,
+// showing HH:MM. Deliberately the simplest thing that can work: one board,
+// one panel, no second microcontroller.
+//
+// Wiring (same as proto/digit, all on the 3V3/GND side of the Photon 2):
+//   module VCC  -> 3V3        module CS   -> S3
+//   module GND  -> GND        module DC   -> S4
+//   module DIN  -> MO  (S0)   module RST  -> A5
+//   module CLK  -> SCK (S2)   module BUSY -> A2
+//
+// --- The 90-second schedule ------------------------------------------
+// The display is redrawn every 90 s, not every 60: a third fewer wakes
+// and a third less wear on the panel. Each redraw shows the time 60 s
+// AHEAD of the moment it is drawn. With the redraws on a fixed grid this
+// makes the shown minute always either correct or one minute fast, never
+// behind. The price is that one minute in three is never shown at all.
+// GRID_PHASE_S picks WHICH minutes are skipped: at 30, redraws land at
+// hh:mm:30 and hh:mm:00 alternately and the shown minutes are those with
+// (minute % 3) of 0 or 1 — so :00, :15, :30 and :45 all appear (each
+// arriving 30 s early). At phase 0 the clock would never show a round
+// hour, which is why the grid is offset.
+//
+// --- Power ------------------------------------------------------------
+// Between redraws the Photon is in ULTRA_LOW_POWER sleep with Wi-Fi off.
+// ULP (not HIBERNATE) because it resumes where it left off with RAM
+// intact; HIBERNATE draws less while asleep but every wake is a full
+// Device OS boot, which costs far more than it saves at one wake per
+// 90 s. Wi-Fi comes up only every SYNC_INTERVAL_S to correct the RTC and
+// publish a status line (battery volts, measured RTC drift).
+//
+// --- Reflashing a sleeping clock --------------------------------------
+// Asleep, the board is unreachable. Press RESET: for the first
+// BOOT_AWAKE_MS after any boot it stays awake and cloud-connected, so
+// `particle flash felix_fisher ...` works in that window.
+//
+// --- Never wrong-but-plausible ----------------------------------------
+// If the time has never synced, the last sync is too old to trust, or
+// the battery is nearly flat, the panel shows --:-- instead of digits.
+
+#include "Particle.h"
+#include <time.h>
+
+SYSTEM_MODE(SEMI_AUTOMATIC);
+SYSTEM_THREAD(ENABLED);
+SerialLogHandler logHandler(LOG_LEVEL_INFO);
+
+// ------------------------------------------------------------ settings --
+
+// Standard-time offset from UTC, in hours. US daylight-saving rules are
+// applied on top (see localOffset). -5 = US Eastern. This is a stopgap
+// until the clock reads its timezone from Stra2us.
+static const int TZ_STD_OFFSET_H = -5;
+
+static const long GRID_S         = 90;      // redraw period
+static const long GRID_PHASE_S   = 30;      // see header: keeps :00/:15/:30/:45
+static const long LEAD_S         = 60;      // shown time runs this far ahead
+static const long SYNC_INTERVAL_S = 6 * 3600;
+static const long SYNC_STALE_S    = 3 * 86400;  // older than this: show --:--
+// After a failed sync, wait this long before trying again. Without it a
+// clock that has lost its Wi-Fi would spend 45 s with the radio on at
+// every 90 s wake and flatten the pack in a few days.
+static const long SYNC_RETRY_S    = 30 * 60;
+static const unsigned long BOOT_AWAKE_MS = 120000;
+static const float VBAT_DEAD     = 3.30f;   // below this: show --:--
+
+// Which way up landscape is depends on how the module is mounted. If the
+// time appears upside down, flip this.
+static const bool ROTATE_180 = false;
+
+static const pin_t PIN_CS   = S3;
+static const pin_t PIN_DC   = S4;
+static const pin_t PIN_RST  = A5;
+static const pin_t PIN_BUSY = A2;
+
+// --------------------------------------------------------------- panel --
+
+// Native panel geometry is portrait: 128 source lines (x) by 296 gate
+// lines (y). Landscape is done in px() by rotating coordinates.
+static const int PW = 128, PH = 296;
+static const int ROW_BYTES = PW / 8;
+static uint8_t fb[ROW_BYTES * PH];          // bit set = white
+
+// Partial-refresh waveform for this panel, from Waveshare's open-source
+// driver (epd2in9_V2.cpp, MIT-style licence, (c) Waveshare 2020). Only
+// the first 153 bytes are sent, exactly as their driver does. The stock
+// table is used unmodified on purpose: hand-tuned "faster" waveforms can
+// leave a net DC voltage on the pixels and age the panel.
+static const uint8_t LUT_PARTIAL[153] = {
+    0x00,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x80,0x80,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x40,0x40,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x80,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x0A,0x00,0x00,0x00,0x00,0x00,0x02,
+    0x01,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x01,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x22,0x22,0x22,0x22,0x22,0x22,0x00,0x00,0x00,
+};
+
+static void cmd(uint8_t c) {
+    digitalWrite(PIN_DC, LOW);
+    digitalWrite(PIN_CS, LOW);
+    SPI.transfer(c);
+    digitalWrite(PIN_CS, HIGH);
+}
+
+static void data(uint8_t d) {
+    digitalWrite(PIN_DC, HIGH);
+    digitalWrite(PIN_CS, LOW);
+    SPI.transfer(d);
+    digitalWrite(PIN_CS, HIGH);
+}
+
+// BUSY is active HIGH. Returns ms waited, or -1 on timeout.
+static long waitIdle(unsigned long timeoutMs) {
+    unsigned long start = millis();
+    while (digitalRead(PIN_BUSY) == HIGH) {
+        if (millis() - start > timeoutMs) return -1;
+        delay(2);
+    }
+    return (long)(millis() - start);
+}
+
+static void setWindowFull() {
+    cmd(0x44); data(0x00); data(ROW_BYTES - 1);
+    cmd(0x45); data(0x00); data(0x00); data((PH - 1) & 0xFF); data((PH - 1) >> 8);
+    cmd(0x4E); data(0x00);
+    cmd(0x4F); data(0x00); data(0x00);
+    waitIdle(1000);
+}
+
+static void writeRam(uint8_t ramCmd) {
+    cmd(ramCmd);
+    digitalWrite(PIN_DC, HIGH);
+    digitalWrite(PIN_CS, LOW);
+    for (size_t i = 0; i < sizeof(fb); i++) SPI.transfer(fb[i]);
+    digitalWrite(PIN_CS, HIGH);
+}
+
+// Every update ends by putting the panel into deep sleep (mode 1, which
+// keeps its image RAM). Leaving the drive voltages up between updates is
+// the classic way to shorten an e-paper's life.
+static void panelSleep() {
+    cmd(0x10); data(0x01);
+}
+
+// Full refresh: the slow, flashing kind, using the waveform stored in the
+// panel. Clears ghosting and lays down the base image that partial
+// refreshes are measured against. Same sequence as proto/digit, which is
+// proven on this module.
+static long panelFull() {
+    digitalWrite(PIN_RST, HIGH); delay(20);
+    digitalWrite(PIN_RST, LOW);  delay(5);
+    digitalWrite(PIN_RST, HIGH); delay(20);
+    waitIdle(2000);
+    cmd(0x12); delay(10); waitIdle(2000);           // software reset
+
+    cmd(0x01); data((PH - 1) & 0xFF); data((PH - 1) >> 8); data(0x00);
+    cmd(0x11); data(0x03);
+    cmd(0x3C); data(0x05);
+    cmd(0x21); data(0x00); data(0x80);
+    cmd(0x18); data(0x80);
+    setWindowFull();
+
+    writeRam(0x24);
+    writeRam(0x26);
+    cmd(0x22); data(0xF7);
+    cmd(0x20);
+    delay(10);
+    long took = waitIdle(15000);
+    panelSleep();
+    return took;
+}
+
+// Partial refresh: no flash, a fraction of a second. Follows Waveshare's
+// SetFrameMemory_Partial / DisplayFrame_Partial step for step, including
+// writing only the "new" RAM — the 0x37 option turns on the controller's
+// ping-pong mode, in which it keeps the previous image itself. The short
+// reset pulse is what wakes the controller from deep sleep.
+static long panelPartial() {
+    digitalWrite(PIN_RST, LOW);  delay(2);
+    digitalWrite(PIN_RST, HIGH); delay(2);
+    waitIdle(2000);
+
+    cmd(0x32);
+    for (size_t i = 0; i < sizeof(LUT_PARTIAL); i++) data(LUT_PARTIAL[i]);
+    waitIdle(1000);
+
+    cmd(0x37);
+    data(0x00); data(0x00); data(0x00); data(0x00); data(0x00);
+    data(0x40); data(0x00); data(0x00); data(0x00); data(0x00);
+    cmd(0x3C); data(0x80);
+    cmd(0x22); data(0xC0);
+    cmd(0x20);
+    waitIdle(2000);
+
+    setWindowFull();
+    writeRam(0x24);
+    cmd(0x22); data(0x0F);
+    cmd(0x20);
+    delay(5);
+    long took = waitIdle(5000);
+    panelSleep();
+    return took;
+}
+
+// ------------------------------------------------------------- drawing --
+
+static const int LW = 296, LH = 128;        // landscape canvas
+
+static inline void px(int lx, int ly) {     // set one landscape pixel black
+    if (lx < 0 || lx >= LW || ly < 0 || ly >= LH) return;
+    int x, y;
+    if (!ROTATE_180) { x = PW - 1 - ly; y = lx; }
+    else             { x = ly;          y = PH - 1 - lx; }
+    fb[y * ROW_BYTES + x / 8] &= ~(0x80 >> (x & 7));
+}
+
+// Segments are elongated hexagons, the classic seven-segment look.
+static void hseg(int x0, int x1, int yc, int half) {
+    for (int dy = -half; dy <= half; dy++)
+        for (int x = x0 + abs(dy); x <= x1 - abs(dy); x++) px(x, yc + dy);
+}
+
+static void vseg(int xc, int y0, int y1, int half) {
+    for (int dx = -half; dx <= half; dx++)
+        for (int y = y0 + abs(dx); y <= y1 - abs(dx); y++) px(xc + dx, y);
+}
+
+// Layout on the 296x128 canvas: four 56x104 digits, a 36-wide colon
+// channel in the middle, 8 px side margins.
+static const int DIGIT_W = 56, DIGIT_H = 104, DIGIT_T = 14;
+static const int DIGIT_Y = (LH - DIGIT_H) / 2;
+static const int DIGIT_X[4] = { 8, 74, 166, 232 };
+static const int COLON_X = 148;
+
+//                                 a b c d e f g  (bit 6 .. bit 0)
+static const uint8_t SEG[10] = {
+    0b1111110, 0b0110000, 0b1101101, 0b1111001, 0b0110011,
+    0b1011011, 0b1011111, 0b1110000, 0b1111111, 0b1111011,
+};
+static const uint8_t SEG_DASH = 0b0000001;
+
+static void drawGlyph(int slot, uint8_t s) {
+    const int half = DIGIT_T / 2, gap = 2;
+    const int xl = DIGIT_X[slot] + half, xr = DIGIT_X[slot] + DIGIT_W - 1 - half;
+    const int yt = DIGIT_Y + half,       yb = DIGIT_Y + DIGIT_H - 1 - half;
+    const int ym = (yt + yb) / 2;
+    if (s & 0b1000000) hseg(xl + gap, xr - gap, yt, half);
+    if (s & 0b0100000) vseg(xr, yt + gap, ym - gap, half);
+    if (s & 0b0010000) vseg(xr, ym + gap, yb - gap, half);
+    if (s & 0b0001000) hseg(xl + gap, xr - gap, yb, half);
+    if (s & 0b0000100) vseg(xl, ym + gap, yb - gap, half);
+    if (s & 0b0000010) vseg(xl, yt + gap, ym - gap, half);
+    if (s & 0b0000001) hseg(xl + gap, xr - gap, ym, half);
+}
+
+static void drawColon() {
+    for (int k = -1; k <= 1; k += 2) {
+        int cy = LH / 2 + k * 22;
+        for (int dy = -6; dy <= 6; dy++)
+            for (int dx = -6; dx <= 6; dx++) px(COLON_X + dx, cy + dy);
+    }
+}
+
+// hh < 0 draws --:--
+static void drawTime(int hh, int mm) {
+    memset(fb, 0xFF, sizeof(fb));
+    if (hh < 0) {
+        for (int i = 0; i < 4; i++) drawGlyph(i, SEG_DASH);
+    } else {
+        drawGlyph(0, SEG[hh / 10]);
+        drawGlyph(1, SEG[hh % 10]);
+        drawGlyph(2, SEG[mm / 10]);
+        drawGlyph(3, SEG[mm % 10]);
+    }
+    drawColon();
+}
+
+// ---------------------------------------------------------------- time --
+
+// US daylight-saving rule: starts 02:00 local standard time on the second
+// Sunday of March, ends 02:00 local daylight time (= 01:00 standard) on
+// the first Sunday of November. Done by hand with gmtime_r so nothing
+// depends on Device OS's own zone handling.
+static long localOffset(time_t utc) {
+    time_t stdLocal = utc + TZ_STD_OFFSET_H * 3600L;
+    struct tm t;
+    gmtime_r(&stdLocal, &t);
+    int month = t.tm_mon + 1, day = t.tm_mday, hour = t.tm_hour;
+    int wdayOfFirst = ((t.tm_wday - (day - 1)) % 7 + 7) % 7;    // 0 = Sunday
+    int firstSunday = 1 + (7 - wdayOfFirst) % 7;
+
+    bool dst;
+    if (month < 3 || month > 11)        dst = false;
+    else if (month > 3 && month < 11)   dst = true;
+    else if (month == 3) {
+        int secondSunday = firstSunday + 7;
+        dst = day > secondSunday || (day == secondSunday && hour >= 2);
+    } else {
+        dst = day < firstSunday || (day == firstSunday && hour < 1);
+    }
+    return TZ_STD_OFFSET_H * 3600L + (dst ? 3600L : 0L);
+}
+
+// --------------------------------------------------------------- state --
+
+static bool   g_timeKnown   = false;
+static time_t g_lastSync    = 0;
+static time_t g_lastSyncTry = 0;        // last attempt, successful or not
+static time_t g_lastSlot    = 0;        // grid slot most recently drawn
+static int    g_lastShownMin = -1;      // -2 = dashes on screen
+static bool   g_baseValid   = false;    // a full refresh has laid the base
+static bool   g_online      = true;
+static unsigned long g_updates = 0;
+static long   g_lastDriftS  = 0;
+static long   g_lastRefreshMs = 0;
+
+// LI+ is wired to an internal ADC channel scaled 0-4095 = 0-5 V (divisor
+// from Particle's Photon 2 datasheet). Reads a little low under load.
+static float readVbat() {
+    long sum = 0;
+    for (int i = 0; i < 16; i++) sum += analogRead(A6);
+    return (sum / 16.0f) / 819.2f;
+}
+
+static void goOffline() {
+    if (!g_online) return;
+    Particle.disconnect();
+    waitFor(Particle.disconnected, 5000);
+    WiFi.off();
+    g_online = false;
+}
+
+// Bring Wi-Fi up, let the cloud correct the RTC, report, and go dark
+// again. Drift is how far the RTC had wandered since the last sync, in
+// whole seconds — the number that says whether six hours between syncs
+// is too long, fine, or wastefully short for this board's clock.
+static void doSync() {
+    time_t before = Time.now();
+    unsigned long m0 = millis();
+    g_lastSyncTry = before;
+    WiFi.on();
+    Particle.connect();
+    g_online = true;
+    if (waitFor(Particle.connected, 45000)) {
+        Particle.syncTime();
+        waitFor(Particle.syncTimeDone, 15000);
+        if (Particle.syncTimeDone()) {
+            long expected = (long)before + (long)((millis() - m0) / 1000);
+            g_lastDriftS = expected - (long)Time.now();
+            g_lastSync = Time.now();
+        }
+        Particle.publish("atomichron/status", String::format(
+            "vbat=%.2f drift_s=%ld updates=%lu refresh_ms=%ld",
+            readVbat(), g_lastDriftS, g_updates, g_lastRefreshMs));
+        delay(2000);        // let the publish leave before the radio drops
+    }
+    goOffline();
+}
+
+static void show(int hh, int mm) {
+    int key = (hh < 0) ? -2 : hh * 60 + mm;
+    if (key == g_lastShownMin) return;
+    drawTime(hh, mm);
+    // Full refresh for the first image, for dashes, and once an hour (the
+    // :00 redraw) to clear the ghosting partial refreshes build up.
+    bool full = !g_baseValid || hh < 0 || mm == 0 || g_lastShownMin == -2;
+    g_lastRefreshMs = full ? panelFull() : panelPartial();
+    g_baseValid = true;
+    g_lastShownMin = key;
+    g_updates++;
+    Log.info("shown %02d:%02d %s refresh %ld ms", hh, mm,
+             full ? "full" : "partial", g_lastRefreshMs);
+}
+
+// ----------------------------------------------------------- lifecycle --
+
+void setup() {
+    pinMode(PIN_CS, OUTPUT);   digitalWrite(PIN_CS, HIGH);
+    pinMode(PIN_DC, OUTPUT);   digitalWrite(PIN_DC, HIGH);
+    pinMode(PIN_RST, OUTPUT);  digitalWrite(PIN_RST, HIGH);
+    pinMode(PIN_BUSY, INPUT_PULLDOWN);
+
+    SPI.begin();
+    SPI.setBitOrder(MSBFIRST);
+    SPI.setDataMode(SPI_MODE0);
+    SPI.setClockSpeed(2, MHZ);
+
+    Particle.connect();
+    show(-1, 0);            // --:-- until the time is known
+}
+
+void loop() {
+    if (!g_timeKnown) {
+        if (Particle.connected() && Time.isValid()) {
+            g_timeKnown = true;
+            g_lastSync = Time.now();
+        } else {
+            delay(200);
+            return;
+        }
+    }
+
+    time_t now = Time.now();
+    // Most recent grid instant at or before now.
+    time_t slot = ((now - GRID_PHASE_S) / GRID_S) * GRID_S + GRID_PHASE_S;
+
+    if (slot != g_lastSlot) {
+        g_lastSlot = slot;
+        bool trusted = (now - g_lastSync) < SYNC_STALE_S && readVbat() >= VBAT_DEAD;
+        if (trusted) {
+            time_t shown = slot + LEAD_S;
+            time_t local = shown + localOffset(shown);
+            struct tm t;
+            gmtime_r(&local, &t);
+            show(t.tm_hour, t.tm_min);
+        } else {
+            show(-1, 0);
+        }
+    }
+
+    // Reflash window after boot: stay awake and connected.
+    if (millis() < BOOT_AWAKE_MS) {
+        delay(100);
+        return;
+    }
+
+    if (g_online) goOffline();
+    if (Time.now() - g_lastSync >= SYNC_INTERVAL_S &&
+        Time.now() - g_lastSyncTry >= SYNC_RETRY_S) doSync();
+
+    long secs = (long)(slot + GRID_S) - (long)Time.now();
+    if (secs > 1) {
+        SystemSleepConfiguration cfg;
+        cfg.mode(SystemSleepMode::ULTRA_LOW_POWER)
+           .duration((uint32_t)(secs * 1000UL));
+        System.sleep(cfg);
+    } else if (secs > 0) {
+        delay(100);         // too short to be worth a sleep cycle
+    }
+}
