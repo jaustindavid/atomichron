@@ -1,2 +1,5 @@
 *.bin
 .DS_Store
+
+# Per-build copy of a device header; contains a secret.
+fw/*/src/creds.h

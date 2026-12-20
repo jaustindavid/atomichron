@@ -1,0 +1,5 @@
+# Per-device headers hold each clock's Stra2us shared secret and the real
+# service host. This repo is public, so none of them are ever committed.
+# Only the placeholder template is tracked.
+*.h
+!device_name.h
