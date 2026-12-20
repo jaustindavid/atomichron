@@ -124,9 +124,38 @@ raccoons and tanuki. The animal says what the clock is built on:
 - `proto/hand/` — 28BYJ-48 stepper test for the 24-hour hand, with a
   battery-voltage reading.
 
-Build and flash, e.g.: `particle compile p2 fw/fisher --saveTo fisher.bin`
-then `particle flash --local fisher.bin` (USB) or
-`particle flash <device> fisher.bin` (Wi-Fi, device must be awake).
+Build and flash a fisher clock with the Makefile:
+
+    make flash DEVICE=felix_fisher     # compile + flash over USB
+    make ota   DEVICE=felix_fisher     # compile + flash over Wi-Fi
+
+A sleeping clock cannot be flashed: press RESET and flash within two
+minutes. The prototypes build directly, e.g.
+`particle compile p2 proto/hand --saveTo hand.bin`.
+
+## Stra2us
+
+Clocks read their timezone from Stra2us and report a status line to it,
+under the app `atomichron`. See `atomichron.s2s.yaml` (the catalog) and
+`fw/fisher/src/Stra2us.h` (a slim client written for this project).
+
+- Keys: `timezone_offset_hours` (standard-time offset) and `dst_enabled`
+  (0 = none, 1 = US rule), same names and meanings as critterchron.
+- Status goes to `atomichron/public/heartbeep` at boot and at each
+  six-hourly time sync.
+- Each clock has a device header in `devices/` holding its client id,
+  shared secret and the service host. Those files are git-ignored; only
+  `devices/device_name.h`, a placeholder template, is tracked. **This
+  repo is public: never commit a real secret or host.**
+- New clock: provision it in the Stra2us admin page (app `atomichron`,
+  client id = device name), copy the template to `devices/<name>.h`, and
+  paste the secret in.
+- Set values with `stra2us set` (run from this directory), not
+  `stra2us put`, which stores numbers as text:
+
+      stra2us catalog publish
+      stra2us set app timezone_offset_hours -5.0
+      stra2us set app dst_enabled 1
 
 ## First prototype
 

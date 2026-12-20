@@ -43,16 +43,31 @@
 #include "Particle.h"
 #include <time.h>
 
+// creds.h is one clock's device header (devices/<device>.h), copied in by
+// the Makefile. It carries the Stra2us secret and is never committed. A
+// build without it still works: the clock just uses its compiled-in
+// timezone and reports only to Particle.
+#if __has_include("creds.h")
+#include "creds.h"
+#include "Stra2us.h"
+#define HAVE_STRA2US 1
+#endif
+
 SYSTEM_MODE(SEMI_AUTOMATIC);
 SYSTEM_THREAD(ENABLED);
 SerialLogHandler logHandler(LOG_LEVEL_INFO);
 
 // ------------------------------------------------------------ settings --
 
-// Standard-time offset from UTC, in hours. US daylight-saving rules are
-// applied on top (see localOffset). -5 = US Eastern. This is a stopgap
-// until the clock reads its timezone from Stra2us.
-static const int TZ_STD_OFFSET_H = -5;
+// Timezone. These compiled-in values are the fallback, used until
+// Stra2us has answered and whenever a key is unset there. The live values
+// come from the Stra2us keys `timezone_offset_hours` (standard-time
+// offset from UTC) and `dst_enabled` (0 = none, 1 = US rule), named and
+// defined exactly as in critterchron. -5 / US rule = US Eastern.
+static const float TZ_STD_HOURS_DEFAULT = -5.0f;
+static const int   DST_RULE_DEFAULT     = 1;
+static float g_tzStdHours = TZ_STD_HOURS_DEFAULT;
+static int   g_dstRule    = DST_RULE_DEFAULT;
 
 static const long GRID_S         = 90;      // redraw period
 static const long GRID_PHASE_S   = 30;      // see header: keeps :00/:15/:30/:45
@@ -339,7 +354,9 @@ static void drawTime(int hh, int mm) {
 // the first Sunday of November. Done by hand with gmtime_r so nothing
 // depends on Device OS's own zone handling.
 static long localOffset(time_t utc) {
-    time_t stdLocal = utc + TZ_STD_OFFSET_H * 3600L;
+    long stdSecs = lroundf(g_tzStdHours * 3600.0f);
+    if (g_dstRule != 1) return stdSecs;
+    time_t stdLocal = utc + stdSecs;
     struct tm t;
     gmtime_r(&stdLocal, &t);
     int month = t.tm_mon + 1, day = t.tm_mday, hour = t.tm_hour;
@@ -355,7 +372,7 @@ static long localOffset(time_t utc) {
     } else {
         dst = day < firstSunday || (day == firstSunday && hour < 1);
     }
-    return TZ_STD_OFFSET_H * 3600L + (dst ? 3600L : 0L);
+    return stdSecs + (dst ? 3600L : 0L);
 }
 
 // --------------------------------------------------------------- state --
@@ -372,6 +389,9 @@ static long   g_lastDriftS  = 0;
 static long   g_lastRefreshMs = 0;
 static int    g_lowCount    = 0;        // consecutive redraws at/below VBAT_STOP
 static float  g_bootVbat    = 0;        // resting voltage, read before the radio
+// Outcome of the last Stra2us pass, carried in the Particle status line
+// so a Stra2us problem is visible through the other channel.
+static char   g_s2Status[64] = "off";
 
 // LI+ is wired to an internal ADC channel scaled 0-4095 = 0-5 V (divisor
 // from Particle's Photon 2 datasheet). Reads a little low under load.
@@ -396,9 +416,68 @@ static void goOffline() {
 // resting value used for the shutdown decision.
 static void publishStatus() {
     Particle.publish("atomichron/status", String::format(
-        "vbat=%.2f boot_vbat=%.2f drift_s=%ld updates=%lu refresh_ms=%ld",
-        readVbat(), g_bootVbat, g_lastDriftS, g_updates, g_lastRefreshMs));
+        "vbat=%.2f boot_vbat=%.2f drift_s=%ld updates=%lu refresh_ms=%ld s2=%s",
+        readVbat(), g_bootVbat, g_lastDriftS, g_updates, g_lastRefreshMs,
+        g_s2Status));
 }
+
+#ifdef HAVE_STRA2US
+static Stra2us g_s2(STRA2US_HOST, STRA2US_PORT, STRA2US_CLIENT_ID,
+                    STRA2US_SECRET_HEX, STRA2US_APP, DEVICE_NAME);
+
+// One Stra2us pass, done while the radio is already up for a time sync:
+// read the two timezone values, then publish the status line that Stra2us
+// keeps as history. Needs a correct clock (requests are timestamped), so
+// it always runs after the Particle time sync.
+//
+// A failed read leaves the current value alone; only a definite "not set"
+// from the server drops back to the compiled-in default. Values survive
+// in RAM across ULP sleep and are re-read at every boot.
+static void s2Sync() {
+    bool ok = true;
+    double v;
+
+    Stra2us::Result r = g_s2.getNumber("timezone_offset_hours", v);
+    if (r == Stra2us::FOUND) {
+        if (v >= -12.0 && v <= 14.0) g_tzStdHours = (float)v;
+    } else if (r == Stra2us::NOT_SET) {
+        g_tzStdHours = TZ_STD_HOURS_DEFAULT;
+    } else {
+        ok = false;
+    }
+
+    r = g_s2.getNumber("dst_enabled", v);
+    if (r == Stra2us::FOUND) {
+        g_dstRule = ((int)v == 1) ? 1 : 0;
+    } else if (r == Stra2us::NOT_SET) {
+        g_dstRule = DST_RULE_DEFAULT;
+    } else {
+        ok = false;
+    }
+    char readErr[48];
+    strlcpy(readErr, g_s2.lastError(), sizeof(readErr));
+
+    // tz= is the offset in effect right now, DST included, so a wrong
+    // setting is visible from the server side.
+    char hb[256];
+    snprintf(hb, sizeof(hb),
+        "up=%lu wall=%lu fw=fisher vbat=%.2f boot_vbat=%.2f rssi=%d "
+        "tz=%.2f dst=%d drift_s=%ld updates=%lu refresh_ms=%ld cfg=%s",
+        (unsigned long)System.uptime(), (unsigned long)Time.now(),
+        readVbat(), g_bootVbat, (int)WiFi.RSSI(),
+        localOffset(Time.now()) / 3600.0f, g_dstRule,
+        g_lastDriftS, g_updates, g_lastRefreshMs, ok ? "ok" : "stale");
+    int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb);
+
+    if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
+    else if (st != 200) snprintf(g_s2Status, sizeof(g_s2Status), "pub:%s", g_s2.lastError());
+    else                strlcpy(g_s2Status, "ok", sizeof(g_s2Status));
+    for (char* c = g_s2Status; *c; c++) if (*c == ' ') *c = '_';
+    Log.info("stra2us: %s tz=%.2f dst=%d", g_s2Status, g_tzStdHours, g_dstRule);
+}
+#else
+static void s2Sync() {}
+#endif
 
 // Bring Wi-Fi up, let the cloud correct the RTC, report, and go dark
 // again. Drift is how far the RTC had wandered since the last sync, in
@@ -418,6 +497,7 @@ static void doSync() {
             long expected = (long)before + (long)((millis() - m0) / 1000);
             g_lastDriftS = expected - (long)Time.now();
             g_lastSync = Time.now();
+            s2Sync();
         }
         publishStatus();
         delay(2000);        // let the publish leave before the radio drops
@@ -490,6 +570,9 @@ void setup() {
     // Readable for the BOOT_AWAKE_MS after a RESET:
     //   particle get felix_fisher vbat
     Particle.variable("vbat", [] { return (double)readVbat(); });
+    // Outcome of the last Stra2us pass ("ok", "read:<why>", "pub:<why>",
+    // or "off" before the first one):  particle get felix_fisher s2
+    Particle.variable("s2", g_s2Status);
 
     Particle.connect();
     g_online = true;
@@ -512,6 +595,7 @@ void loop() {
         if (Particle.connected() && Time.isValid()) {
             g_timeKnown = true;
             g_lastSync = Time.now();
+            s2Sync();
             publishStatus();
         } else {
             // Still no time: replace the readout with --:-- so a stuck

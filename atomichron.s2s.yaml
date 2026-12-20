@@ -1,0 +1,67 @@
+# Stra2us catalog for atomichron clocks.
+#
+# Describes the live-tunable values a clock reads from Stra2us. Publishing
+# this (`stra2us catalog publish`, run from this directory) is what makes
+# `stra2us set` / `stra2us show` and the admin screens work for the app.
+# The catalog is advisory: it does not grant or restrict access.
+#
+# Key names and meanings are kept identical to critterchron's so the two
+# fleets are operated the same way.
+
+app: atomichron
+
+# Topic the clocks publish their status line to, and how often. A fisher
+# clock reports at boot and then at each time sync (every 6 hours), so
+# "online" here means "has reported within the last 12 hours".
+telemetry_topic: "{app}/public/heartbeep"
+heartbeat_interval_seconds: 21600
+
+# Scope legend:
+#   app     — atomichron/public/<key>    — default for every clock
+#   device  — atomichron/<device>/<key>  — one clock's override
+# A clock reads the device value first, then the app value, and falls back
+# to the value compiled into its firmware if neither is set or Stra2us
+# cannot be reached.
+#
+# Write these with `stra2us set`, never `stra2us put`: `put` stores a
+# number as text, and the clocks reject text where a number is expected.
+#   stra2us set app timezone_offset_hours -5.0
+#   stra2us set felix_fisher timezone_offset_hours -6.0
+
+vars:
+
+  timezone_offset_hours:
+    label: "Timezone offset (standard, hours)"
+    type: float
+    default: -5.0
+    scope: [app, device]
+    range: [-12.0, 14.0]
+    help: |
+      UTC offset in hours for the clock's STANDARD time (DST off).
+      e.g. -5.0 for US Eastern, -6.0 for US Central, -7.0 for US
+      Mountain, 0.0 for UTC.
+
+      If `dst_enabled` is set, the clock adds one hour during the DST
+      window. Always give the standard-time offset here; never shift it
+      by hand for the season.
+
+      Fisher clocks redraw on a 90-second grid, so offsets must be a
+      multiple of 15 minutes (0.25) — true of every real timezone.
+
+  dst_enabled:
+    label: "DST rule"
+    type: int
+    default: 1
+    scope: [app, device]
+    enum:
+      - {value: 0, label: "disabled"}
+      - {value: 1, label: "US"}
+    help: |
+      Which daylight-saving rule the clock applies.
+
+      `disabled` (0): `timezone_offset_hours` is used as-is all year.
+      Right for places that do not observe DST (Arizona, Hawaii).
+
+      `US` (1): adds one hour from the second Sunday of March to the
+      first Sunday of November, changing at 02:00 local. The status
+      line's `tz=` field shows the offset actually in effect.
