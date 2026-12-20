@@ -36,8 +36,9 @@
 // `particle flash felix_fisher ...` works in that window.
 //
 // --- Never wrong-but-plausible ----------------------------------------
-// If the time has never synced, the last sync is too old to trust, or
-// the battery is nearly flat, the panel shows --:-- instead of digits.
+// If the time has never synced or the last sync is too old to trust, the
+// panel shows --:-- instead of digits. If the battery is nearly flat it
+// shows "bAtt" and the clock stops until it is charged and RESET.
 
 #include "Particle.h"
 #include <time.h>
@@ -63,7 +64,27 @@ static const long SYNC_STALE_S    = 3 * 86400;  // older than this: show --:--
 // every 90 s wake and flatten the pack in a few days.
 static const long SYNC_RETRY_S    = 30 * 60;
 static const unsigned long BOOT_AWAKE_MS = 120000;
-static const float VBAT_DEAD     = 3.30f;   // below this: show --:--
+// Battery shutdown. At or below VBAT_STOP on two redraws in a row the
+// clock shows "bAtt" and hibernates until RESET is pressed; it then only
+// resumes if the pack reads VBAT_RESUME or more.
+//  - 3.50 V stop: the Photon 2's battery input is only specified down to
+//    3.6 V, and the real danger is Wi-Fi — its current spikes on a weak
+//    pack cause a brownout restart, every restart holds the radio on for
+//    BOOT_AWAKE_MS, and that loop finishes the battery off. Roughly 10%
+//    of a lithium-ion cell is left at 3.5 V, and leaving it there is
+//    kind to the cell.
+//  - 3.90 V resume: a resting cell creeps back up on its own, so without
+//    a wide gap a flat clock would come back to life on RESET and die
+//    again minutes later.
+// There is deliberately no timed wake to re-check the battery: charging
+// it and pressing RESET is the whole procedure.
+static const float VBAT_STOP     = 3.50f;
+static const float VBAT_RESUME   = 3.90f;
+// "Stopped for low battery" has to survive hibernate, which wipes RAM,
+// so it lives in emulated EEPROM. Written only on entering and leaving
+// the stopped state — a handful of writes over the clock's life.
+static const int      LATCH_ADDR  = 0;
+static const uint32_t LATCH_MAGIC = 0xBA77DEADu;
 
 // Which way up landscape is depends on how the module is mounted. If the
 // time appears upside down, flip this.
@@ -238,13 +259,14 @@ static void vseg(int xc, int y0, int y1, int half) {
         for (int y = y0 + abs(dx); y <= y1 - abs(dx); y++) px(xc + dx, y);
 }
 
-// Layout on the 296x128 canvas, sized to nearly fill the glass: four
-// 64x122 digits, 6 px between the digits of a pair, a 24-wide colon
-// channel in the middle, 2 px side margins and 3 px top and bottom.
-// (The first cut was 56x104 with 8-12 px margins; it read as small.)
-static const int DIGIT_W = 64, DIGIT_H = 122, DIGIT_T = 16;
+// Layout on the 296x128 canvas with NO margin: four 65x128 digits that
+// run to the edge of the active area, 6 px between the digits of a pair
+// and a 24-wide colon channel in the middle. The module has a wide white
+// physical border around the glass, which does the job a margin would.
+// (Earlier cuts: 56x104 with 8-12 px margins, then 64x122 with 2-3 px.)
+static const int DIGIT_W = 65, DIGIT_H = 128, DIGIT_T = 16;
 static const int DIGIT_Y = (LH - DIGIT_H) / 2;
-static const int DIGIT_X[4] = { 2, 72, 160, 230 };
+static const int DIGIT_X[4] = { 0, 71, 160, 231 };
 static const int COLON_X = 148;
 
 //                                 a b c d e f g  (bit 6 .. bit 0)
@@ -253,6 +275,8 @@ static const uint8_t SEG[10] = {
     0b1011011, 0b1011111, 0b1110000, 0b1111111, 0b1111011,
 };
 static const uint8_t SEG_DASH = 0b0000001;
+// "bAtt" — the closest seven segments get to BATT.
+static const uint8_t SEG_BATT[4] = { 0b0011111, 0b1110111, 0b0001111, 0b0001111 };
 
 static void drawGlyph(int slot, uint8_t s) {
     const int half = DIGIT_T / 2, gap = 2;
@@ -328,6 +352,7 @@ static bool   g_online      = true;
 static unsigned long g_updates = 0;
 static long   g_lastDriftS  = 0;
 static long   g_lastRefreshMs = 0;
+static int    g_lowCount    = 0;        // consecutive redraws at/below VBAT_STOP
 
 // LI+ is wired to an internal ADC channel scaled 0-4095 = 0-5 V (divisor
 // from Particle's Photon 2 datasheet). Reads a little low under load.
@@ -387,6 +412,28 @@ static void show(int hh, int mm) {
              full ? "full" : "partial", g_lastRefreshMs);
 }
 
+// Show "bAtt" and stop for good. E-paper holds the image with no power,
+// so the message stays up while the board sits in HIBERNATE (about a fifth
+// of the ULP sleep current). Only RESET brings it back; setup() then
+// decides whether the pack has been charged enough to resume.
+static void stopForBattery() {
+    memset(fb, 0xFF, sizeof(fb));
+    for (int i = 0; i < 4; i++) drawGlyph(i, SEG_BATT[i]);
+    panelFull();
+    goOffline();
+    for (;;) {
+        // D10 (WKP) is named only so the sleep request has a wake source
+        // and cannot be rejected as invalid; with its pull-down and
+        // nothing wired to it, it never fires. A button from D10 to 3V3
+        // would work as a second way to wake, if one is ever wanted.
+        pinMode(D10, INPUT_PULLDOWN);
+        SystemSleepConfiguration cfg;
+        cfg.mode(SystemSleepMode::HIBERNATE).gpio(D10, RISING);
+        System.sleep(cfg);
+        delay(1000);        // only reached if the sleep request failed
+    }
+}
+
 // ----------------------------------------------------------- lifecycle --
 
 void setup() {
@@ -400,7 +447,18 @@ void setup() {
     SPI.setDataMode(SPI_MODE0);
     SPI.setClockSpeed(2, MHZ);
 
+    // Read the battery before the radio comes up, while it is at rest.
+    g_online = false;
+    uint32_t latch = 0;
+    EEPROM.get(LATCH_ADDR, latch);
+    if (latch == LATCH_MAGIC) {
+        if (readVbat() < VBAT_RESUME) stopForBattery();     // never returns
+        latch = 0;
+        EEPROM.put(LATCH_ADDR, latch);
+    }
+
     Particle.connect();
+    g_online = true;
     show(-1, 0);            // --:-- until the time is known
 }
 
@@ -421,7 +479,17 @@ void loop() {
 
     if (slot != g_lastSlot) {
         g_lastSlot = slot;
-        bool trusted = (now - g_lastSync) < SYNC_STALE_S && readVbat() >= VBAT_DEAD;
+        // Judge the battery only with the radio off; Wi-Fi drags the
+        // reading down and would trip the shutdown early.
+        if (!g_online) {
+            g_lowCount = (readVbat() <= VBAT_STOP) ? g_lowCount + 1 : 0;
+            if (g_lowCount >= 2) {
+                uint32_t latch = LATCH_MAGIC;
+                EEPROM.put(LATCH_ADDR, latch);
+                stopForBattery();                           // never returns
+            }
+        }
+        bool trusted = (now - g_lastSync) < SYNC_STALE_S;
         if (trusted) {
             time_t shown = slot + LEAD_S;
             time_t local = shown + localOffset(shown);
