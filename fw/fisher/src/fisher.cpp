@@ -18,9 +18,18 @@
 // behind. The price is that one minute in three is never shown at all.
 // The redraw offset picks WHICH minutes are skipped: at 30, redraws land at
 // hh:mm:30 and hh:mm:00 alternately and the shown minutes are those with
-// (minute % 3) of 0 or 1 — so :00, :15, :30 and :45 all appear (each
-// arriving 30 s early). At phase 0 the clock would never show a round
-// hour, which is why the grid is offset.
+// (minute % 3) of 0 or 1 — so :00, :15, :30 and :45 all appear. At
+// offset 0 the clock would never show a round hour, which is why the
+// grid is offset.
+//
+// The grid is anchored to real time (redraws happen when the Unix time
+// minus the offset is a multiple of the period), not to when the clock
+// booted, so the pattern is the same every hour and after every restart:
+//   12:57:30 draws 12:58     held until 12:59:00   (30 s fast, then right)
+//   12:59:00 draws 13:00     held until 13:00:30   (60 s fast, then right)
+//   13:00:30 draws 13:01     held until 13:02:00   (30 s fast, then right)
+//   13:02:00 draws 13:03     ... and 13:02 is never shown.
+// So at 13:00:00 exactly the display reads 13:00, and has for a minute.
 //
 // --- Power ------------------------------------------------------------
 // Between redraws the Photon is in ULTRA_LOW_POWER sleep with Wi-Fi off.
