@@ -16,8 +16,10 @@
 //   ULN2003 driver +   -> VUSB        driver IN1 -> D2    IN3 -> D4
 //   ULN2003 driver -   -> GND         driver IN2 -> D3    IN4 -> D5
 // Hall home sensor (TI DRV5055, analog): supply -> 3V3, ground -> GND,
-// output -> A0. Always powered on this USB-supplied clock. At the moment
-// the firmware only REPORTS it (see "hall" below); homing comes next.
+// output -> A0. Always powered on this USB-supplied clock. A magnet in
+// the underside of the intermediate wheel passes over it once per turn of
+// that wheel, which is once every 3 hours of hand travel (2880 steps).
+// See "hall sensor" below for calibration and homing.
 //
 // --- How it knows where the hands are --------------------------------
 // It doesn't sense them (yet). The firmware keeps a count: where the
@@ -57,7 +59,10 @@
 //                   hand onto its mark before calling hands. Negative = back.
 //   hold  "1|0"     1 = stop following the time (for working on the clock)
 //   hallreset ""    forget the sensor's recorded minimum and maximum
-// Cloud variables: status, hall
+//   calibrate ""    sweep the magnet past the sensor, learn what it looks
+//                   like and where it sits, and save that (set hands first)
+//   home ""         sweep, find the magnet, and correct the count from it
+// Cloud variables: status, hall, hallcal
 
 #include "Particle.h"
 #include <time.h>
@@ -187,6 +192,8 @@ static void planMove(long delta) {
     g_moves++;
 }
 
+static void sweepSample();      // hall sensor section, further down
+
 // One step at a time from loop(), so cloud functions and the network stay
 // responsive during a long catch-up.
 static void serviceMotor() {
@@ -203,12 +210,246 @@ static void serviceMotor() {
     }
     unsigned long now = micros();
     if (g_energized && now - g_lastStepUs < (unsigned long)g_stepUs) return;
+    // During a sweep, read the sensor at each position just before leaving
+    // it, i.e. after the rotor has had a full step time to settle there.
+    sweepSample();
     g_pos += (g_legTarget > g_pos) ? 1 : -1;
     long phase = DIRECTION * g_pos;
     coils(SEQ[((phase % 8) + 8) % 8]);
     g_energized = true;
     g_lastStepUs = now;
     g_saveDue = true;
+}
+
+// ------------------------------------------------------------ hall sensor --
+//
+// Nothing about the magnet is assumed. Bench experience (2026-12-21): the
+// signal is far smaller than the datasheet arithmetic suggested (this
+// magnet pressed directly on the sensor moves the output only about
+// +/-0.55 V, and about 0.1 V at a 4 mm gap); which way it moves depends on
+// which face of the magnet ended up outward, and that is hard to control
+// when fitting one; and its position relative to the hands depends on how
+// the gears happened to mesh. So every clock is CALIBRATED once, and the
+// result is kept in EEPROM:
+//
+//   rest    the sensor's reading with no magnet near
+//   sign    +1 or -1: whether this magnet raises or lowers the reading
+//   amp     how far it moves at the closest point, in ADC counts
+//   phase   the step count, modulo 2880, at which the magnet is centred
+//
+// `calibrate` learns all four by sweeping the wheel two full turns with
+// the count already trusted (hands set). The magnet's centre is taken as
+// the midpoint between where the signal rises through half its height and
+// where it falls back through it, which uses the whole peak rather than a
+// single noisy top sample, and works the same whether the peak is sharp,
+// broad or flat-topped. Seeing the magnet twice, 2880 steps apart, is the
+// built-in check that the result is real.
+//
+// `home` does the reverse: sweep, find the centre, compare with `phase`,
+// and correct the count by the difference. The magnet comes round four
+// times per 12 hours, so homing fixes the minute hand exactly but cannot
+// tell which of four 3-hour slots it is in; the saved count (or `hands`)
+// settles that, and homing assumes the count is within 90 minutes.
+//
+// All sweeps run forward, the same direction as normal running, so the
+// slack in the gears is on the same side in calibration, homing and use.
+
+static int g_hallNow = 0, g_hallMin = 4095, g_hallMax = 0;
+static long g_hallMinPos = 0, g_hallMaxPos = 0;     // step count where each was seen
+static String g_hall = "no reading yet";
+static String g_hallCal = "not calibrated";
+
+static const long WHEEL_STEPS = 2880;               // one turn of the intermediate wheel
+// A peak smaller than this many counts is not trusted. Noise on an
+// averaged reading is a few counts; the weakest usable bench signal so far
+// was about 130.
+static const int HALL_MIN_AMP = 40;
+
+struct HallCal { uint32_t magic; int16_t rest; int16_t amp; int16_t sign; int16_t phase; int16_t width; int16_t check; };
+static const uint32_t HALLCAL_MAGIC = 0x4A11CA1Bu;
+static const int HALLCAL_ADDR = 40;
+static HallCal g_cal = { 0, 0, 0, 0, 0, 0, 0 };
+static bool g_calValid = false;
+static long g_lastHomeErr = 0;                      // steps the last `home` corrected by
+
+static int16_t calCheck(const HallCal& c) {
+    return (int16_t)~(c.rest ^ c.amp ^ c.sign ^ c.phase ^ c.width);
+}
+
+static int readHall() {
+    // Average of four: single ADC reads on the Photon 2 are a few counts noisy.
+    return (analogRead(HALL_PIN) + analogRead(HALL_PIN) + analogRead(HALL_PIN) + analogRead(HALL_PIN)) / 4;
+}
+
+static void sampleHall() {
+    int v = readHall();
+    g_hallNow = v;
+    if (v < g_hallMin) { g_hallMin = v; g_hallMinPos = g_pos; }
+    if (v > g_hallMax) { g_hallMax = v; g_hallMaxPos = g_pos; }
+}
+
+static int fnHallReset(String) {
+    g_hallMin = 4095;
+    g_hallMax = 0;
+    return 0;
+}
+
+// A sweep: the motor runs forward and one reading is stored per step.
+// Two wheel turns is the longest (calibration); 11.5 KB of the Photon 2's
+// RAM, static so it is not on the stack.
+enum SweepMode { SWEEP_NONE, SWEEP_CALIBRATE, SWEEP_HOME };
+static const long SWEEP_MAX = 2 * WHEEL_STEPS;
+static int16_t g_sweep[SWEEP_MAX];
+static SweepMode g_sweepMode = SWEEP_NONE;
+static long g_sweepStart = 0, g_sweepLen = 0, g_sweepGot = 0;
+
+static bool startSweep(SweepMode mode, long len) {
+    if (g_sweepMode != SWEEP_NONE || moving()) return false;
+    g_sweepMode = mode;
+    g_sweepStart = g_pos;
+    g_sweepLen = len;
+    g_sweepGot = 0;
+    planMove(len);
+    return true;
+}
+
+// Called by the motor code just before each step of a sweep.
+static void sweepSample() {
+    if (g_sweepMode == SWEEP_NONE) return;
+    long i = g_pos - g_sweepStart;
+    if (i >= 0 && i < g_sweepLen && i < SWEEP_MAX) {
+        g_sweep[i] = (int16_t)readHall();
+        if (i + 1 > g_sweepGot) g_sweepGot = i + 1;
+    }
+}
+
+// The reading with no magnet near: the most common value in the sweep.
+// (A plain average would be dragged toward the peak.)
+static int sweepRest() {
+    static uint16_t bins[512];
+    memset(bins, 0, sizeof(bins));
+    for (long i = 0; i < g_sweepGot; i++) bins[(g_sweep[i] >> 3) & 511]++;
+    int best = 0;
+    for (int b = 1; b < 512; b++) if (bins[b] > bins[best]) best = b;
+    return best * 8 + 4;
+}
+
+// Find complete peaks in the sweep: each is a stretch where the signal,
+// taken in the magnet's direction, stays above half its height. Returns
+// how many were found; their centres (as offsets into the sweep) and
+// widths go in the arrays. A peak already under way at the first sample
+// is skipped, because its start was not seen.
+static int sweepPeaks(int rest, int sign, int amp, long* centres, long* widths, int maxPeaks) {
+    int half = amp / 2;
+    int n = 0;
+    bool above = (sign * (g_sweep[0] - rest)) > half;
+    bool skipping = above;
+    long rise = -1;
+    for (long i = 1; i < g_sweepGot && n < maxPeaks; i++) {
+        bool a = (sign * (g_sweep[i] - rest)) > half;
+        if (a && !above) rise = i;
+        if (!a && above) {
+            if (!skipping && rise >= 0) {
+                centres[n] = (rise + i) / 2;
+                widths[n] = i - rise;
+                n++;
+            }
+            skipping = false;
+            rise = -1;
+        }
+        above = a;
+    }
+    return n;
+}
+
+static long wrapWheel(long steps) {
+    long m = steps % WHEEL_STEPS;
+    return m < 0 ? m + WHEEL_STEPS : m;
+}
+
+static void finishSweep() {
+    SweepMode mode = g_sweepMode;
+    g_sweepMode = SWEEP_NONE;
+    if (g_sweepGot < g_sweepLen) {
+        g_hallCal = String::format("sweep incomplete (%ld of %ld samples)", g_sweepGot, g_sweepLen);
+        return;
+    }
+
+    int rest = sweepRest();
+    int lo = 4095, hi = 0;
+    for (long i = 0; i < g_sweepGot; i++) { if (g_sweep[i] < lo) lo = g_sweep[i]; if (g_sweep[i] > hi) hi = g_sweep[i]; }
+
+    if (mode == SWEEP_CALIBRATE) {
+        // Whichever way the reading moved furthest from rest is the magnet.
+        int sign = (hi - rest >= rest - lo) ? +1 : -1;
+        int amp = (sign > 0) ? hi - rest : rest - lo;
+        if (amp < HALL_MIN_AMP) {
+            g_hallCal = String::format("FAILED: no magnet seen (rest %d, range %d..%d, need a swing of %d)",
+                                       rest, lo, hi, HALL_MIN_AMP);
+            return;
+        }
+        long c[4], w[4];
+        int n = sweepPeaks(rest, sign, amp, c, w, 4);
+        if (n < 1) {
+            g_hallCal = String::format("FAILED: swing of %d seen but no complete peak (rest %d)", amp, rest);
+            return;
+        }
+        g_cal.magic = HALLCAL_MAGIC;
+        g_cal.rest = (int16_t)rest;
+        g_cal.amp = (int16_t)amp;
+        g_cal.sign = (int16_t)sign;
+        g_cal.phase = (int16_t)wrapWheel(g_sweepStart + c[0]);
+        g_cal.width = (int16_t)w[0];
+        g_cal.check = calCheck(g_cal);
+        EEPROM.put(HALLCAL_ADDR, g_cal);
+        g_calValid = true;
+        // Two peaks should be exactly one wheel turn apart. How far they
+        // are from that is the measurement's repeatability.
+        if (n >= 2) {
+            g_hallCal = String::format(
+                "calibrated: rest=%d amp=%d (%s) phase=%d width=%ld; second pass %+ld steps from expected",
+                rest, amp, sign > 0 ? "rises" : "falls", (int)g_cal.phase, w[0], (c[1] - c[0]) - WHEEL_STEPS);
+        } else {
+            g_hallCal = String::format(
+                "calibrated: rest=%d amp=%d (%s) phase=%d width=%ld; only one pass seen, repeatability unknown",
+                rest, amp, sign > 0 ? "rises" : "falls", (int)g_cal.phase, w[0]);
+        }
+        return;
+    }
+
+    // SWEEP_HOME: use the stored description of the magnet.
+    long c[2], w[2];
+    int n = sweepPeaks(g_cal.rest, g_cal.sign, g_cal.amp, c, w, 2);
+    if (n < 1) {
+        g_hallCal = String::format("home FAILED: magnet not found (range %d..%d, expected swing %d %s from %d)",
+                                   lo, hi, (int)g_cal.amp, g_cal.sign > 0 ? "up" : "down", (int)g_cal.rest);
+        return;
+    }
+    // Where the count says the magnet was centred, against where it should
+    // be. The difference, folded into +/- half a wheel turn, is how far
+    // the count is out.
+    long err = wrapWheel(g_sweepStart + c[0] - g_cal.phase);
+    if (err > WHEEL_STEPS / 2) err -= WHEEL_STEPS;
+    g_pos -= err;
+    g_legTarget -= err;
+    g_finalTarget -= err;
+    g_lastHomeErr = err;
+    g_known = true;
+    g_saveDue = true;
+    g_hallCal = String::format("homed: count corrected by %+ld steps (%+.1f min on the dial); peak width %ld",
+                               -err, -err / 16.0, w[0]);
+}
+
+static void loadCal() {
+    HallCal c;
+    EEPROM.get(HALLCAL_ADDR, c);
+    if (c.magic == HALLCAL_MAGIC && c.check == calCheck(c) && (c.sign == 1 || c.sign == -1) &&
+        c.amp >= HALL_MIN_AMP && c.phase >= 0 && c.phase < WHEEL_STEPS) {
+        g_cal = c;
+        g_calValid = true;
+        g_hallCal = String::format("stored: rest=%d amp=%d (%s) phase=%d width=%d",
+                                   (int)c.rest, (int)c.amp, c.sign > 0 ? "rises" : "falls", (int)c.phase, (int)c.width);
+    }
 }
 
 // ------------------------------------------------------------------ time --
@@ -252,6 +493,7 @@ static long targetSteps() {
 // hours" is one hour back, not eleven forward.
 static void followTime() {
     if (!g_known || g_hold || moving() || !Time.isValid()) return;
+    if (g_sweepMode != SWEEP_NONE) return;
     long delta = targetSteps() - wrap(g_pos);
     if (delta > CYCLE_STEPS / 2)  delta -= CYCLE_STEPS;
     if (delta < -CYCLE_STEPS / 2) delta += CYCLE_STEPS;
@@ -305,15 +547,16 @@ static void s2Sync() {
     strlcpy(readErr, g_s2.lastError(), sizeof(readErr));
 
     long p = wrap(g_pos);
-    char hb[400];
+    char hb[480];
     snprintf(hb, sizeof(hb),
         "up=%lu wall=%lu fw=stepper rssi=%d tz=%.2f dst=%d cfg=%s "
         "known=%d hold=%d hands=%02ld:%02ld pos=%ld moves=%lu last_move=%ld "
-        "sync_s=%ld step_us=%ld backlash=%ld",
+        "sync_s=%ld step_us=%ld backlash=%ld hall=%d hall_amp=%d home_err=%ld",
         (unsigned long)System.uptime(), (unsigned long)Time.now(), (int)WiFi.RSSI(),
         localOffset(Time.now()) / 3600.0f, g_dstRule, ok ? "ok" : "stale",
         (int)g_known, (int)g_hold, (p / 960 == 0) ? 12L : p / 960, (p % 960) / 16, p,
-        g_moves, g_lastMoveSteps, g_syncIntervalS, g_stepUs, g_backlashSteps);
+        g_moves, g_lastMoveSteps, g_syncIntervalS, g_stepUs, g_backlashSteps,
+        g_hallNow, g_calValid ? (int)g_cal.amp : 0, g_lastHomeErr);
     int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb, HEARTBEAT_TTL_S);
 
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
@@ -325,33 +568,6 @@ static void s2Sync() {
 #else
 static void s2Sync() {}
 #endif
-
-// ------------------------------------------------------------ hall sensor --
-
-// The DRV5055 is an analog sensor: its output rests at half the supply
-// (about 2048 counts of 4095 here) and swings up or down as a magnet
-// approaches, depending on the pole. For now this only watches it, so the
-// wiring and the magnet gap can be checked before any homing logic is
-// built on top: the current reading, and the lowest and highest seen
-// since the last hallreset. The extremes are what show a magnet passing —
-// a single reading taken by hand would almost always miss the peak.
-static int g_hallNow = 0, g_hallMin = 4095, g_hallMax = 0;
-static long g_hallMinPos = 0, g_hallMaxPos = 0;     // step count where each was seen
-static String g_hall = "no reading yet";
-
-static void sampleHall() {
-    // Average of four: single ADC reads on the Photon 2 are a few counts noisy.
-    int v = (analogRead(HALL_PIN) + analogRead(HALL_PIN) + analogRead(HALL_PIN) + analogRead(HALL_PIN)) / 4;
-    g_hallNow = v;
-    if (v < g_hallMin) { g_hallMin = v; g_hallMinPos = g_pos; }
-    if (v > g_hallMax) { g_hallMax = v; g_hallMaxPos = g_pos; }
-}
-
-static int fnHallReset(String) {
-    g_hallMin = 4095;
-    g_hallMax = 0;
-    return 0;
-}
 
 // ------------------------------------------------------- cloud functions --
 
@@ -387,6 +603,23 @@ static int fnJog(String arg) {
     return (int)n;
 }
 
+// Learn the magnet. Needs the count to be right first, because what gets
+// stored is where the magnet sits relative to the hands: jog the hands
+// onto a mark, call `hands`, then call this. Runs the hands forward six
+// hours' worth (two wheel turns, about 12 s); the clock then brings them
+// back to the time by itself.
+static int fnCalibrate(String) {
+    if (!g_known) return -4;
+    return startSweep(SWEEP_CALIBRATE, 2 * WHEEL_STEPS) ? 0 : -3;
+}
+
+// Find the magnet and correct the count from it. One wheel turn plus
+// enough extra to be sure of seeing a whole peak.
+static int fnHome(String) {
+    if (!g_calValid) return -5;
+    return startSweep(SWEEP_HOME, WHEEL_STEPS + 600) ? 0 : -3;
+}
+
 static int fnHold(String arg) {
     g_hold = arg.toInt() != 0;
     return g_hold ? 1 : 0;
@@ -405,7 +638,11 @@ void setup() {
     Particle.function("jog", fnJog);
     Particle.function("hold", fnHold);
     Particle.function("hallreset", fnHallReset);
+    Particle.function("calibrate", fnCalibrate);
+    Particle.function("home", fnHome);
     Particle.variable("hall", g_hall);
+    Particle.variable("hallcal", g_hallCal);
+    loadCal();
     pinMode(HALL_PIN, INPUT);
     Particle.variable("status", g_status);
     Particle.variable("s2", g_s2Status);
@@ -422,6 +659,10 @@ void loop() {
     static unsigned long lastSlow = 0;
     if (millis() - lastSlow < 250) return;
     lastSlow = millis();
+
+    // A sweep's motion has ended: work out what it saw before anything else
+    // moves the hands.
+    if (g_sweepMode != SWEEP_NONE && !moving()) finishSweep();
 
     followTime();
 
