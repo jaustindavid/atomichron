@@ -9,3 +9,11 @@ build/
 
 # Generated gear outlines; rebuild with mech/gears/gears.py
 mech/gears/out/
+
+# Shared sources copied into the stepper build from fw/fisher/src.
+fw/stepper/src/Stra2us.h
+fw/stepper/src/Stra2us.cpp
+fw/stepper/src/hmac_sha256.h
+fw/stepper/src/hmac_sha256.cpp
+fw/stepper/src/sha256.h
+fw/stepper/src/sha256.cpp

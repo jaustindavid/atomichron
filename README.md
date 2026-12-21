@@ -127,6 +127,13 @@ raccoons and tanuki. The animal says what the clock is built on:
   credentials from the device header, flashing over USB. Shares fisher's Stra2us and
   crypto sources; its panel and drawing code is still a hand-kept copy.
   No battery sensing until a voltage divider is fitted.
+- `fw/stepper/` — the two-handed mechanical clock on a Photon 2
+  (florence_fisher): one geared stepper drives both hands at 16 steps a
+  minute through the printed gear train. Always powered, always online.
+  It keeps a count of where the hands are, saved across restarts; until
+  the Hall home sensor is fitted it has to be told once with
+  `particle call <device> hands HH:MM`. Build with
+  `make ota-stepper DEVICE=florence_fisher`.
 - `proto/coil/` — ATtiny85 test for a quartz movement's coil: a button
   steps through pulse lengths and step rates, one full turn of the
   minute hand (3,600 steps) at a time, to find what the movement needs. Runs on the chip's factory clock, so it

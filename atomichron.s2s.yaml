@@ -179,6 +179,32 @@ vars:
       the only window in which a battery clock can be reflashed or its
       cloud variables read: press RESET, then act within this time.
 
+  # ---- Stepper (mechanical) clocks only -------------------------------
+
+  step_interval_us:
+    type: int
+    default: 2000
+    scope: [app, device]
+    range: [800, 20000]
+    help: |
+      Microseconds per motor step when the hands are moving. Smaller is
+      faster. Below about 800 the motor stalls instead of stepping; raise
+      it if the hands miss steps during a long catch-up.
+
+  backlash_steps:
+    type: int
+    default: 64
+    scope: [app, device]
+    range: [0, 480]
+    help: |
+      How far a BACKWARD move overshoots before coming forward again, in
+      motor steps (16 steps = one minute on the dial). It makes every move
+      finish in the forward direction, so slack in the gear train always
+      ends up on the same side. Set it comfortably larger than the slack;
+      0 turns the overshoot off. Normal running is always forward, so
+      this only acts on backward corrections such as the autumn clock
+      change.
+
   # ---- Written by the clocks themselves -------------------------------
 
   learned_rate_ppm:

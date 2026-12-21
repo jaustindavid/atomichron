@@ -32,7 +32,16 @@ MARTEN_DIR   = build/marten-$(DEVICE)/marten
 MARTEN_OUT   = build/marten-$(DEVICE)/out
 SHARED_SRC   = Stra2us.h Stra2us.cpp hmac_sha256.h hmac_sha256.cpp sha256.h sha256.cpp
 
-.PHONY: fisher flash ota marten flash-marten check clean
+# The stepper (mechanical) clock is also a Photon 2 build. Its Stra2us and
+# crypto sources are the same files fisher uses, copied in at build time
+# (the copies are git-ignored) so there is one version of each.
+#
+#   make stepper       DEVICE=florence_fisher            compile
+#   make flash-stepper DEVICE=florence_fisher            compile + flash over USB
+#   make ota-stepper   DEVICE=florence_fisher            compile + flash over Wi-Fi
+STEPPER_BIN = build/stepper-$(DEVICE).bin
+
+.PHONY: fisher flash ota marten flash-marten stepper flash-stepper ota-stepper check clean
 
 check:
 	@test -n "$(DEVICE)" || { echo "usage: make fisher DEVICE=<name>"; exit 1; }
@@ -63,5 +72,18 @@ flash-marten: marten
 	@test -n "$(PORT)" || { echo "usage: make flash-marten DEVICE=<name> PORT=/dev/cu.usbmodemXXXX"; exit 1; }
 	$(ARDUINO_CLI) upload --fqbn $(MARTEN_FQBN) -p $(PORT) --input-dir $(MARTEN_OUT) $(MARTEN_DIR)
 
+stepper: check
+	@mkdir -p build
+	cd fw/fisher/src && cp $(SHARED_SRC) $(CURDIR)/fw/stepper/src/
+	cp devices/$(DEVICE).h fw/stepper/src/creds.h
+	$(PARTICLE) compile p2 fw/stepper --saveTo $(STEPPER_BIN)
+
+flash-stepper: stepper
+	$(PARTICLE) flash --local $(STEPPER_BIN)
+
+ota-stepper: stepper
+	$(PARTICLE) flash $(DEVICE) $(STEPPER_BIN)
+
 clean:
-	rm -rf build fw/fisher/src/creds.h
+	rm -rf build fw/fisher/src/creds.h fw/stepper/src/creds.h
+	cd fw/stepper/src && rm -f $(SHARED_SRC)
