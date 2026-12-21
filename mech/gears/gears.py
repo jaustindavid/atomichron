@@ -30,7 +30,7 @@ at its standard value.
 
 Output, in ./out (millimetres):
     <name>.dxf       one closed outline per gear, centred on the origin,
-                     plus its bore; import into an Onshape sketch as mm
+                     plus its bore; the file declares millimetres
     assembly.svg     all gears in mesh, for checking by eye
 
 Bores. The motor gear gets the 28BYJ-48's flatted shaft (5 mm round, 3 mm
@@ -164,9 +164,18 @@ def dxf_circle(radius, layer):
 
 
 def write_dxf(path, gear):
-    # R12-style ASCII DXF: the most widely accepted flavour. It carries no
-    # units, so choose millimetres when importing.
-    body = ["0", "SECTION", "2", "ENTITIES"]
+    # R12-style ASCII DXF: the most widely accepted flavour. The header
+    # declares millimetres ($INSUNITS 4, $MEASUREMENT 1 = metric) for
+    # importers that do not ask. $INSUNITS post-dates R12, so a strict R12
+    # reader may ignore it; if a gear comes in 25.4x too big, the importer
+    # assumed inches. Check: the motor gear's tip diameter is 98.65 mm at
+    # the default module.
+    body = ["0", "SECTION", "2", "HEADER",
+            "9", "$ACADVER", "1", "AC1009",
+            "9", "$INSUNITS", "70", "4",
+            "9", "$MEASUREMENT", "70", "1",
+            "0", "ENDSEC",
+            "0", "SECTION", "2", "ENTITIES"]
     body += dxf_polyline(gear.outline(), "GEAR")
     if isinstance(gear.bore, list):
         for loop in gear.bore:
