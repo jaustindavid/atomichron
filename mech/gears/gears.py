@@ -32,6 +32,10 @@ Output, in ./out (millimetres):
     <name>.dxf       one closed outline per gear, centred on the origin,
                      plus its bore; the file declares millimetres
     assembly.svg     all gears in mesh, for checking by eye
+    base_layout.dxf  drilling layout for the base plate: the two fixed
+                     pins, the motor shaft hole and the motor's mounting
+                     holes (layer HOLES), with gear and motor outlines
+                     for reference (layer REF)
 
 Bores. The motor gear gets the 28BYJ-48's flatted shaft (5 mm round, 3 mm
 across the flats) plus --fit. Every other gear gets a small pilot circle;
@@ -187,6 +191,63 @@ def write_dxf(path, gear):
         f.write("\n".join(body) + "\n")
 
 
+# 28BYJ-48 outline, FROM MEMORY OF THE COMMON DRAWING — check against the
+# motor with calipers before cutting anything. All in mm.
+MOTOR_BODY_DIA = 28.0       # round can
+MOTOR_SHAFT_OFFSET = 8.0    # shaft axis to can centre
+MOTOR_BOSS_DIA = 9.0        # raised collar around the shaft (~1.5 tall)
+MOTOR_EAR_SPACING = 35.0    # between the two mounting-ear holes
+MOTOR_EAR_HOLE = 4.2        # hole in each ear
+
+
+def dxf_circle_at(cx, cy, radius, layer):
+    return ["0", "CIRCLE", "8", layer, "10", "%.5f" % cx, "20", "%.5f" % cy, "40", "%.5f" % radius]
+
+
+def write_base_layout(path, minute, motor, iwheel, pin_dia, boss_clearance):
+    """Drilling layout for the base plate, with the centre axis at the origin.
+
+    Layer HOLES is what to cut: the two fixed pins, the motor shaft hole
+    and the two motor mounting holes. Layer REF is for reference only:
+    each gear's pitch circle and tip circle, and the motor can.
+
+    The motor sits behind the plate with its shaft coming through. Its can
+    is placed on the far side of the shaft from the clock's centre, on the
+    line of centres, so the can stays clear of the centre pin's boss; the
+    mounting ears then lie on a line square to that.
+    """
+    out = ["0", "SECTION", "2", "HEADER",
+           "9", "$ACADVER", "1", "AC1009",
+           "9", "$INSUNITS", "70", "4",
+           "9", "$MEASUREMENT", "70", "1",
+           "0", "ENDSEC",
+           "0", "SECTION", "2", "ENTITIES"]
+    out += dxf_circle_at(minute.cx, minute.cy, pin_dia / 2.0, "HOLES")
+    out += dxf_circle_at(iwheel.cx, iwheel.cy, pin_dia / 2.0, "HOLES")
+    out += dxf_circle_at(motor.cx, motor.cy, (MOTOR_BOSS_DIA + boss_clearance) / 2.0, "HOLES")
+
+    # Unit vector from the clock centre out through the motor shaft.
+    dx, dy = motor.cx - minute.cx, motor.cy - minute.cy
+    d = math.hypot(dx, dy)
+    ux, uy = dx / d, dy / d
+    can_x, can_y = motor.cx + ux * MOTOR_SHAFT_OFFSET, motor.cy + uy * MOTOR_SHAFT_OFFSET
+    ears = []
+    for sign in (+1, -1):
+        ex = can_x - uy * sign * MOTOR_EAR_SPACING / 2.0
+        ey = can_y + ux * sign * MOTOR_EAR_SPACING / 2.0
+        ears.append((ex, ey))
+        out += dxf_circle_at(ex, ey, MOTOR_EAR_HOLE / 2.0, "HOLES")
+
+    out += dxf_circle_at(can_x, can_y, MOTOR_BODY_DIA / 2.0, "REF")
+    for g in (minute, motor, iwheel):
+        out += dxf_circle_at(g.cx, g.cy, g.r, "REF")
+        out += dxf_circle_at(g.cx, g.cy, g.ra, "REF")
+    out += ["0", "ENDSEC", "0", "EOF"]
+    with open(path, "w") as f:
+        f.write("\n".join(out) + "\n")
+    return (can_x, can_y), ears
+
+
 def write_svg(path, gears):
     colours = {1: "#1f6feb", 2: "#d1242f"}
     xs, ys = [], []
@@ -230,6 +291,8 @@ def main():
                     help="mm added to the motor shaft bore for a press fit (default 0.15)")
     ap.add_argument("--pilot", type=float, default=3.0,
                     help="pilot bore diameter in mm for the other gears (default 3.0)")
+    ap.add_argument("--pin", type=float, default=3.0,
+                    help="diameter in mm of the two fixed pins, for the base layout (default 3.0)")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "out"))
     args = ap.parse_args()
 
@@ -265,6 +328,8 @@ def main():
     for g in gears:
         write_dxf(os.path.join(args.out, g.name + ".dxf"), g)
     write_svg(os.path.join(args.out, "assembly.svg"), gears)
+    can, ears = write_base_layout(os.path.join(args.out, "base_layout.dxf"),
+                                  minute, motor, iwheel, args.pin, 1.0)
 
     steps_per_min = MOTOR_STEPS * z_minute / z_motor / 60.0
     slow_ratio = (z_iw / z_minute) * (z_hour / z_ip)
@@ -281,6 +346,16 @@ def main():
           % (steps_per_min, "  (exact)" if abs(steps_per_min - round(steps_per_min)) < 1e-9
              else "  (not whole: the firmware must carry the remainder)"))
     print("slow hand:   1 turn per %.0f turns of the minute hand" % slow_ratio)
+    print()
+    print("base plate, centre axis at the origin (x, y in mm):")
+    print("  centre pin              %8.2f %8.2f   dia %.1f" % (minute.cx, minute.cy, args.pin))
+    print("  intermediate pin        %8.2f %8.2f   dia %.1f" % (iwheel.cx, iwheel.cy, args.pin))
+    print("  motor shaft             %8.2f %8.2f   hole dia %.1f (clears the %.0f mm collar)"
+          % (motor.cx, motor.cy, MOTOR_BOSS_DIA + 1.0, MOTOR_BOSS_DIA))
+    print("  motor can centre        %8.2f %8.2f   dia %.0f (reference)" % (can[0], can[1], MOTOR_BODY_DIA))
+    for ex, ey in ears:
+        print("  motor mounting hole     %8.2f %8.2f   dia %.1f" % (ex, ey, MOTOR_EAR_HOLE))
+    print("  (motor dimensions are from memory of the usual 28BYJ-48 drawing: measure yours)")
     print("written to %s" % args.out)
 
 
