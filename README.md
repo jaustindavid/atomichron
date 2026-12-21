@@ -145,6 +145,27 @@ A sleeping clock cannot be flashed: press RESET and flash within two
 minutes. The prototypes build directly, e.g.
 `particle compile p2 proto/hand --saveTo hand.bin`.
 
+## Bench results
+
+- **28BYJ-48 stepper (2026-12-19).** Cannot be stalled by hand at 5 V or
+  straight from a lithium cell (about 3.8 V through the ULN2003 board),
+  holds firmly with the coils off, and is inaudible at a few steps a
+  minute. This kit's motors are true 64:1: 4096 steps per turn.
+- **Quartz movement coil (2026-12-21).** Coil measures 207 ohms. Driven
+  from 3.3 V by `proto/coil` at 16 steps a second: with a 200 ohm series
+  resistor it passes a full minute-hand turn at 32 ms pulses and fails at
+  24 ms; with 350 ohms it fails even at 32 ms. So this movement has
+  little margin: it wants roughly its original current (about 7 mA) and
+  its full pulse length, and 16 steps a second is near its limit. The
+  test never ran at the clock's real one step a second, so the minimum
+  pulse at that rate is still unknown; at 32 ms it would cost roughly
+  2,000 mAh a year in coil current alone.
+- **Fisher on battery (2026-12-20).** After six hours asleep the Photon
+  2's clock was 1 s out. A partial refresh of the 2.9" panel takes about
+  0.8 s and a full one about 4 s.
+- **Marten (2026-12-21).** A full sync (Wi-Fi, NTP, eleven Stra2us reads,
+  one publish) takes about 5 s on the XIAO ESP32-C6.
+
 ## Mechanical parts
 
 - `mech/gears/gears.py` — generates the gear train for the stepper clock
