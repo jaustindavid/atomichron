@@ -126,8 +126,8 @@ raccoons and tanuki. The animal says what the clock is built on:
   crypto sources; its panel and drawing code is still a hand-kept copy.
   No battery sensing until a voltage divider is fitted.
 - `proto/coil/` — ATtiny85 test for a quartz movement's coil: a button
-  steps through pulse lengths and step rates, 60 steps at a time, to
-  find what the movement needs. Runs on the chip's factory clock, so it
+  steps through pulse lengths and step rates, one full turn of the
+  minute hand (3,600 steps) at a time, to find what the movement needs. Runs on the chip's factory clock, so it
   burns in the programmer socket with no fuse changes. `make flash` in
   that folder (needs `arduino-cli core install arduino:avr`).
 - `proto/digit/` — one big digit on one panel, for judging proportions.

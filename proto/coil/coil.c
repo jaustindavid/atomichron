@@ -20,26 +20,34 @@
 // Series resistor: about 1.2 x the coil's measured resistance gives, from
 // 3.3 V, the same current the coil got from its original 1.5 V cell.
 //
-// How to use it. Put a small tape flag on the movement's centre seconds
-// pin so single steps are visible. Every test fires exactly 60 steps,
-// which is one full turn of that pin: IF NO STEP WAS MISSED, THE FLAG ENDS
-// EXACTLY WHERE IT STARTED. Each button press runs the next test in the
-// table below; after the last it wraps round to the first.
+// How to use it. This movement has no seconds pin, so single steps cannot
+// be seen at the hands: one step moves the minute hand a tenth of a
+// degree. Instead every test fires exactly 3600 steps, which is ONE FULL
+// TURN OF THE MINUTE HAND. Note where the minute hand points, press the
+// button, and when the ticking stops IT SHOULD POINT AT THE SAME PLACE.
+// Missing 1% of the steps leaves it more than half a minute mark short.
+// (The first version fired 60 steps per test, one turn of a seconds pin,
+// which this movement does not have.)
 //
-//   press   steps/s   pulse    what it tells you
-//     1        4      32 ms    baseline: should always pass
-//     2        4      24 ms
-//     3        4      16 ms
-//     4        4      12 ms    pulse-length sweep: the shortest that
-//     5        4       8 ms    still passes sets the running cost
-//     6        4       6 ms
-//     7        4       4 ms
-//     8        8      16 ms
-//     9       16      16 ms
-//    10       24      16 ms    rate sweep: the fastest that still
-//    11       32      15 ms    passes sets the catch-up speed
-//    12       48      10 ms
-//    13       64       7 ms
+// Each button press runs the next test in the table; after the last it
+// wraps round to the first. A press during a test is ignored.
+//
+//   press   steps/s   pulse    takes      what it tells you
+//     1       16      32 ms    3 m 45 s   baseline: should always pass
+//     2       16      24 ms    3 m 45 s
+//     3       16      16 ms    3 m 45 s
+//     4       16      12 ms    3 m 45 s   pulse-length sweep: the shortest
+//     5       16       8 ms    3 m 45 s   that still passes sets the
+//     6       16       6 ms    3 m 45 s   running cost
+//     7       16       4 ms    3 m 45 s
+//     8       24      16 ms    2 m 30 s
+//     9       32      15 ms    1 m 53 s   rate sweep: the fastest that
+//    10       48      10 ms    1 m 15 s   still passes sets the catch-up
+//    11       64       7 ms      56 s     speed
+//
+// The pulse sweep runs at 16 steps a second rather than the clock's real
+// one a second only to keep each test under four minutes. That makes it
+// slightly pessimistic: a pulse that works at 16 a second will work at 1.
 //
 // The coil is driven the way the final clock will drive it: both pins
 // idle low (no current), and each step raises one pin for the pulse
@@ -58,9 +66,11 @@
 struct Test { uint8_t rateHz; uint8_t pulseMs; };
 
 static const struct Test TESTS[] = {
-    {  4, 32 }, {  4, 24 }, {  4, 16 }, {  4, 12 }, {  4,  8 }, {  4,  6 }, {  4,  4 },
-    {  8, 16 }, { 16, 16 }, { 24, 16 }, { 32, 15 }, { 48, 10 }, { 64,  7 },
+    { 16, 32 }, { 16, 24 }, { 16, 16 }, { 16, 12 }, { 16,  8 }, { 16,  6 }, { 16,  4 },
+    { 24, 16 }, { 32, 15 }, { 48, 10 }, { 64,  7 },
 };
+// One full turn of the minute hand: 60 steps a minute x 60 minutes.
+#define STEPS_PER_TEST 3600
 #define TEST_COUNT (sizeof(TESTS) / sizeof(TESTS[0]))
 
 // _delay_ms() needs a compile-time constant, so variable waits are built
@@ -86,7 +96,7 @@ static void step(uint8_t pulseMs) {
 
 static void runTest(const struct Test* t) {
     uint16_t periodMs = 1000 / t->rateHz;
-    for (uint8_t i = 0; i < 60; i++) {
+    for (uint16_t i = 0; i < STEPS_PER_TEST; i++) {
         step(t->pulseMs);
         waitMs(periodMs - t->pulseMs);
     }
