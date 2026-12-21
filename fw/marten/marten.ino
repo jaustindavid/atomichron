@@ -78,20 +78,29 @@
 
 // ---------------------------------------------------------------- pins --
 
-static const int PIN_CS   = D3;
-static const int PIN_DC   = D4;
-static const int PIN_RST  = D5;
-static const int PIN_SCK  = D8;
-static const int PIN_MOSI = D10;
-// BUSY differs by board. On the XIAO ESP32-C3, D9 is GPIO9, the chip's
-// boot-mode strapping pin: the panel holds BUSY low when idle, and a low
-// GPIO9 at reset puts a C3 into its USB bootloader instead of running. So
-// on a C3 the panel's BUSY wire goes to D7. On the C6, D9 is an ordinary
-// pin and stays as wired on monte_marten.
-#if CONFIG_IDF_TARGET_ESP32C3
-static const int PIN_BUSY = D7;
+// One pin map per supported board. Two rules shaped these:
+//  - Never put the panel's BUSY wire on a C3's GPIO9. That is the chip's
+//    boot-mode strapping pin; the panel holds BUSY low when idle, and a
+//    low GPIO9 at reset drops a C3 into its USB bootloader instead of
+//    running. (On the XIAO C3, GPIO9 is the pin labelled D9.)
+//  - Stay off the other C3 strapping pins (GPIO2, GPIO8) too. On the
+//    Super Mini, GPIO8 is also the blue LED.
+#if defined(ARDUINO_XIAO_ESP32C6)
+// Seeed XIAO ESP32-C6, as wired on monte_marten.
+static const int PIN_CS = D3, PIN_DC = D4, PIN_RST = D5, PIN_BUSY = D9;
+static const int PIN_SCK = D8, PIN_MOSI = D10;
+#elif defined(ARDUINO_XIAO_ESP32C3)
+// Seeed XIAO ESP32-C3: as the C6, but BUSY on D7.
+static const int PIN_CS = D3, PIN_DC = D4, PIN_RST = D5, PIN_BUSY = D7;
+static const int PIN_SCK = D8, PIN_MOSI = D10;
+#elif defined(ARDUINO_NOLOGO_ESP32C3_SUPER_MINI)
+// ESP32-C3 "Super Mini". GPIO numbers, as printed on the board:
+//   module DIN -> 6    module CLK -> 4    module CS   -> 7
+//   module DC  -> 5    module RST -> 10   module BUSY -> 3
+static const int PIN_CS = 7, PIN_DC = 5, PIN_RST = 10, PIN_BUSY = 3;
+static const int PIN_SCK = 4, PIN_MOSI = 6;
 #else
-static const int PIN_BUSY = D9;
+#error "marten: no pin map for this board; add one above"
 #endif
 
 // --------------------------------------------- state that survives sleep --

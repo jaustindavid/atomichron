@@ -28,6 +28,8 @@
 #define WIFI_PASSWORD        "wifi-password"
 
 // ESP32 (marten) clocks only: which board this is, as an arduino-esp32
-// board id. Leave it out for a XIAO ESP32-C6. Note the C3 wants the
-// panel's BUSY wire on D7, not D9 (see fw/marten/marten.ino).
+// board id. Leave it out for a XIAO ESP32-C6. Supported so far:
+//   XIAO_ESP32C3                  Seeed XIAO ESP32-C3
+//   nologo_esp32c3_super_mini     ESP32-C3 "Super Mini"
+// Each has its own pin map in fw/marten/marten.ino.
 // #define MARTEN_BOARD XIAO_ESP32C3
