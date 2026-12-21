@@ -26,3 +26,9 @@
 // keep theirs in the Particle cloud and ignore these.
 #define WIFI_SSID            "wifi-name"
 #define WIFI_PASSWORD        "wifi-password"
+
+// ESP32 (marten) clocks only: uncomment if a 32.768 kHz watch crystal is
+// fitted across D0/D1. The firmware then keeps time in sleep from the
+// crystal instead of the chip's much less accurate internal oscillator,
+// and falls back by itself if the crystal does not start.
+// #define HAVE_XTAL32K 1

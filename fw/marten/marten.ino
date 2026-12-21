@@ -32,11 +32,12 @@
 // memory (RTC_DATA_ATTR), which deep sleep preserves and any other reset
 // re-initialises. loop() is never reached.
 //
-// Timekeeping. The system clock keeps running through deep sleep, but
-// until the watch crystal is fitted it runs on the chip's internal RC
-// oscillator, which drifts far more than a crystal. drift_s in the status
-// line is the measurement to watch; shorten sync_interval_s if it is
-// large.
+// Timekeeping. The system clock keeps running through deep sleep. On a
+// bare board it runs on the chip's internal RC oscillator, which drifts
+// far more than a crystal (monte_marten: 37 s in six hours). A clock
+// whose device header defines HAVE_XTAL32K uses a watch crystal on D0/D1
+// instead; see xtal32k.c for how. drift_s and clk= in the status line
+// show how well it is doing and which oscillator is in use.
 //
 // Wi-Fi. There is no Particle cloud holding credentials or offering OTA:
 // the SSID and password come from the git-ignored device header, time
@@ -59,6 +60,7 @@
 #include <esp_sleep.h>
 #include <esp_sntp.h>
 #include <driver/gpio.h>
+#include <soc/rtc.h>
 
 #include "creds.h"
 #include "Stra2us.h"
@@ -366,6 +368,15 @@ static long localOffset(time_t utc) {
     return stdSecs + (dst ? 3600L : 0L);
 }
 
+// Which oscillator is timing deep sleep right now: "xtal" if the watch
+// crystal was found and selected at startup (see xtal32k.c), "rc" for the
+// chip's internal oscillator. Reported as clk= in the status line, so a
+// crystal that failed to start is visible from the server side rather
+// than only as mysteriously large drift.
+static const char* sleepClockName() {
+    return rtc_clk_slow_src_get() == SOC_RTC_SLOW_CLK_SRC_XTAL32K ? "xtal" : "rc";
+}
+
 // ------------------------------------------------------------- stra2us --
 
 // How long Stra2us keeps each status line: seven days, the server's
@@ -434,13 +445,14 @@ static void s2Sync() {
         "up=%lu wall=%lu fw=marten rssi=%d "
         "tz=%.2f dst=%ld drift_s=%ld updates=%lu refresh_ms=%ld cfg=%s "
         "sync_s=%ld redraw_s=%ld offset_s=%ld advance_s=%ld rot=%ld awake_s=%ld full_s=%ld "
-        "wakes=%lu sync_ms=%ld",
+        "wakes=%lu sync_ms=%ld clk=%s",
         (unsigned long)(millis() / 1000), (unsigned long)time(nullptr),
         (int)WiFi.RSSI(),
         localOffset(time(nullptr)) / 3600.0f, g_dstRule,
         g_lastDriftS, (unsigned long)g_updates, g_lastRefreshMs, ok ? "ok" : "stale",
         g_syncIntervalS, g_redrawPeriodS, g_redrawOffsetS, g_timeAdvanceS,
-        g_rotation, g_bootAwakeS, g_fullRefreshS, (unsigned long)g_wakes, g_lastSyncMs);
+        g_rotation, g_bootAwakeS, g_fullRefreshS, (unsigned long)g_wakes, g_lastSyncMs,
+        sleepClockName());
     int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb, HEARTBEAT_TTL_S);
 
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
@@ -522,6 +534,13 @@ static void sleepFor(long secs) {
     gpio_hold_en((gpio_num_t)PIN_CS);
     gpio_hold_en((gpio_num_t)PIN_RST);
     Serial.flush();
+#ifdef HAVE_XTAL32K
+    // Keep the crystal's oscillator powered through deep sleep. It is the
+    // thing counting the sleep; if its power domain were switched off the
+    // timer would stop and the board would never wake.
+    if (rtc_clk_slow_src_get() == SOC_RTC_SLOW_CLK_SRC_XTAL32K)
+        esp_sleep_pd_config(ESP_PD_DOMAIN_XTAL32K, ESP_PD_OPTION_ON);
+#endif
     esp_sleep_enable_timer_wakeup((uint64_t)secs * 1000000ULL);
     esp_deep_sleep_start();
 }
@@ -550,7 +569,7 @@ void setup() {
     SPI.setFrequency(2000000);
 
     if (cold) {
-        Serial.println("atomichron marten: cold boot");
+        Serial.printf("atomichron marten: cold boot, sleep clock %s\n", sleepClockName());
         show(-1, 0);            // --:-- until the time is known
     }
 

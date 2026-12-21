@@ -163,6 +163,12 @@ minutes. The prototypes build directly, e.g.
 - **Fisher on battery (2026-12-20).** After six hours asleep the Photon
   2's clock was 1 s out. A partial refresh of the 2.9" panel takes about
   0.8 s and a full one about 4 s.
+- **Marten sleep clock (2026-12-21).** On its internal oscillator
+  monte_marten drifted 37 s in six hours. A 32.768 kHz crystal across
+  D0/D1 of a XIAO ESP32-C6 oscillates without load capacitors, about
+  250 ppm fast, and `fw/marten/xtal32k.c` makes the firmware use it
+  (define `HAVE_XTAL32K` in the device header). Drift with the crystal
+  is not yet measured.
 - **Marten (2026-12-21).** A full sync (Wi-Fi, NTP, eleven Stra2us reads,
   one publish) takes about 5 s on the XIAO ESP32-C6.
 

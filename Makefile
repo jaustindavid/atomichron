@@ -26,6 +26,12 @@ ARDUINO_CLI ?= arduino-cli
 MARTEN_FQBN ?= esp32:esp32:XIAO_ESP32C6
 MARTEN_DIR   = build/marten-$(DEVICE)/marten
 MARTEN_OUT   = build/marten-$(DEVICE)/out
+# A clock whose device header defines HAVE_XTAL32K gets the linker flag
+# that lets fw/marten/xtal32k.c intercept the sleep-clock selection. The
+# flag and the code must go together: the flag without the code fails to
+# link, and the code without the flag is simply never called.
+XTAL_FLAGS   = $(if $(shell grep -E '^\#define[[:space:]]+HAVE_XTAL32K' devices/$(DEVICE).h 2>/dev/null),--build-property "compiler.c.elf.extra_flags=-Wl$(comma)--wrap=rtc_clk_slow_src_set -Wl$(comma)--wrap=rtc_clk_32k_enable -Wl$(comma)--wrap=rtc_clk_32k_disable_external -Wl$(comma)--wrap=rtc_clk_cal")
+comma       := ,
 SHARED_SRC   = Stra2us.h Stra2us.cpp hmac_sha256.h hmac_sha256.cpp sha256.h sha256.cpp
 
 .PHONY: fisher flash ota marten flash-marten check clean
@@ -49,10 +55,10 @@ ota: fisher
 marten: check
 	@! grep -q PASTE_WIFI devices/$(DEVICE).h || { echo "devices/$(DEVICE).h still has the placeholder Wi-Fi settings"; exit 1; }
 	@mkdir -p $(MARTEN_DIR)
-	cp fw/marten/marten.ino $(MARTEN_DIR)/
+	cp fw/marten/marten.ino fw/marten/*.c $(MARTEN_DIR)/
 	cd fw/fisher/src && cp $(SHARED_SRC) $(CURDIR)/$(MARTEN_DIR)/
 	cp devices/$(DEVICE).h $(MARTEN_DIR)/creds.h
-	$(ARDUINO_CLI) compile --fqbn $(MARTEN_FQBN) --build-path $(MARTEN_OUT) $(MARTEN_DIR)
+	$(ARDUINO_CLI) compile --fqbn $(MARTEN_FQBN) --build-path $(MARTEN_OUT) $(XTAL_FLAGS) $(MARTEN_DIR)
 
 flash-marten: marten
 	@test -n "$(PORT)" || { echo "usage: make flash-marten DEVICE=<name> PORT=/dev/cu.usbmodemXXXX"; exit 1; }
