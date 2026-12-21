@@ -121,8 +121,10 @@ raccoons and tanuki. The animal says what the clock is built on:
   landscape showing HH:MM, redrawn every 90 s and running up to a minute
   fast by design. The header comment explains the schedule.
 - `fw/marten/` — the same clock on an ESP32 (first target: Seeed XIAO
-  ESP32-C6). Deep sleep between redraws, NTP for time, Wi-Fi credentials
-  from the device header, flashing over USB. Shares fisher's Stra2us and
+  ESP32-C6; the XIAO ESP32-C3 also builds, selected by `MARTEN_BOARD`
+  in the device header). Deep sleep between redraws, NTP for time, a
+  self-tuning correction for the sleep oscillator's drift, Wi-Fi
+  credentials from the device header, flashing over USB. Shares fisher's Stra2us and
   crypto sources; its panel and drawing code is still a hand-kept copy.
   No battery sensing until a voltage divider is fitted.
 - `proto/coil/` — ATtiny85 test for a quartz movement's coil: a button
@@ -164,11 +166,15 @@ minutes. The prototypes build directly, e.g.
   2's clock was 1 s out. A partial refresh of the 2.9" panel takes about
   0.8 s and a full one about 4 s.
 - **Marten sleep clock (2026-12-21).** On its internal oscillator
-  monte_marten drifted 37 s in six hours. A 32.768 kHz crystal across
-  D0/D1 of a XIAO ESP32-C6 oscillates without load capacitors, about
-  250 ppm fast, and `fw/marten/xtal32k.c` makes the firmware use it
-  (define `HAVE_XTAL32K` in the device header). Drift with the crystal
-  is not yet measured.
+  monte_marten gained 37 s and then 36 s over two consecutive six-hour
+  stretches: about 0.17% fast, and steady. The firmware now learns that
+  rate at each sync and corrects for it; how much error is left is not
+  yet measured. A 32.768 kHz crystal on the XIAO ESP32-C6's D0/D1 was
+  also made to work (it oscillates without load capacitors, about 250 ppm
+  fast, and the clock slept, woke and kept time on it), but only by
+  intercepting ESP-IDF's startup code at link time. That was removed as
+  too fragile; it is in git history as `fw/marten/xtal32k.c`. An
+  external RTC chip is the fallback if compensation is not enough.
 - **Marten (2026-12-21).** A full sync (Wi-Fi, NTP, eleven Stra2us reads,
   one publish) takes about 5 s on the XIAO ESP32-C6.
 

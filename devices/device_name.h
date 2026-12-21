@@ -27,8 +27,7 @@
 #define WIFI_SSID            "wifi-name"
 #define WIFI_PASSWORD        "wifi-password"
 
-// ESP32 (marten) clocks only: uncomment if a 32.768 kHz watch crystal is
-// fitted across D0/D1. The firmware then keeps time in sleep from the
-// crystal instead of the chip's much less accurate internal oscillator,
-// and falls back by itself if the crystal does not start.
-// #define HAVE_XTAL32K 1
+// ESP32 (marten) clocks only: which board this is, as an arduino-esp32
+// board id. Leave it out for a XIAO ESP32-C6. Note the C3 wants the
+// panel's BUSY wire on D7, not D9 (see fw/marten/marten.ino).
+// #define MARTEN_BOARD XIAO_ESP32C3

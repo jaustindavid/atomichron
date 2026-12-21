@@ -32,12 +32,23 @@
 // memory (RTC_DATA_ATTR), which deep sleep preserves and any other reset
 // re-initialises. loop() is never reached.
 //
-// Timekeeping. The system clock keeps running through deep sleep. On a
-// bare board it runs on the chip's internal RC oscillator, which drifts
-// far more than a crystal (monte_marten: 37 s in six hours). A clock
-// whose device header defines HAVE_XTAL32K uses a watch crystal on D0/D1
-// instead; see xtal32k.c for how. drift_s and clk= in the status line
-// show how well it is doing and which oscillator is in use.
+// Timekeeping. The system clock keeps running through deep sleep, but it
+// is timed by the chip's internal RC oscillator, which is far less
+// accurate than a crystal: monte_marten gained 37 s and then 36 s over two
+// consecutive six-hour stretches. That error is large but STEADY, so the
+// firmware measures its own rate at every sync and corrects for it
+// continuously (see "rate compensation" below). The status line reports
+// what is left over (drift_ms), the rate measured over the last interval
+// (raw_ppm) and the rate being applied (rate_ppm).
+//
+// Why not a watch crystal on the chip's 32 kHz pins? It was tried
+// (2026-12-21, git history: fw/marten/xtal32k.c). The precompiled
+// arduino-esp32 libraries are built for the RC oscillator with no runtime
+// switch, and making them use a crystal meant intercepting four functions
+// inside ESP-IDF's startup code at link time. It worked, but it depended
+// on the exact shape of code we do not control. If RC-plus-compensation
+// is ever not good enough, the next step is an external RTC chip on I2C
+// (RV-3028, DS3231), not that.
 //
 // Wi-Fi. There is no Particle cloud holding credentials or offering OTA:
 // the SSID and password come from the git-ignored device header, time
@@ -60,7 +71,7 @@
 #include <esp_sleep.h>
 #include <esp_sntp.h>
 #include <driver/gpio.h>
-#include <soc/rtc.h>
+#include <sys/time.h>
 
 #include "creds.h"
 #include "Stra2us.h"
@@ -70,9 +81,18 @@
 static const int PIN_CS   = D3;
 static const int PIN_DC   = D4;
 static const int PIN_RST  = D5;
-static const int PIN_BUSY = D9;
 static const int PIN_SCK  = D8;
 static const int PIN_MOSI = D10;
+// BUSY differs by board. On the XIAO ESP32-C3, D9 is GPIO9, the chip's
+// boot-mode strapping pin: the panel holds BUSY low when idle, and a low
+// GPIO9 at reset puts a C3 into its USB bootloader instead of running. So
+// on a C3 the panel's BUSY wire goes to D7. On the C6, D9 is an ordinary
+// pin and stays as wired on monte_marten.
+#if CONFIG_IDF_TARGET_ESP32C3
+static const int PIN_BUSY = D7;
+#else
+static const int PIN_BUSY = D9;
+#endif
 
 // --------------------------------------------- state that survives sleep --
 
@@ -118,6 +138,13 @@ RTC_DATA_ATTR static uint32_t g_wakes        = 0;
 RTC_DATA_ATTR static long     g_lastDriftS   = 0;
 RTC_DATA_ATTR static long     g_lastRefreshMs = 0;
 RTC_DATA_ATTR static long     g_lastSyncMs   = 0;    // radio-on time of the last sync
+
+// Rate compensation (see the section of that name further down).
+RTC_DATA_ATTR static float    g_ratePpm      = 0;    // learned: +ve = our clock runs fast
+RTC_DATA_ATTR static bool     g_rateValid    = false;
+RTC_DATA_ATTR static float    g_rawPpm       = 0;    // rate measured over the last interval
+RTC_DATA_ATTR static long     g_lastDriftMs  = 0;    // error left AFTER compensation
+RTC_DATA_ATTR static int64_t  g_corrBaseUs   = 0;    // system time when last corrected
 RTC_DATA_ATTR static char     g_s2Status[64] = "off";
 
 // Anything after 2023 means the clock has been set at least once.
@@ -368,15 +395,6 @@ static long localOffset(time_t utc) {
     return stdSecs + (dst ? 3600L : 0L);
 }
 
-// Which oscillator is timing deep sleep right now: "xtal" if the watch
-// crystal was found and selected at startup (see xtal32k.c), "rc" for the
-// chip's internal oscillator. Reported as clk= in the status line, so a
-// crystal that failed to start is visible from the server side rather
-// than only as mysteriously large drift.
-static const char* sleepClockName() {
-    return rtc_clk_slow_src_get() == SOC_RTC_SLOW_CLK_SRC_XTAL32K ? "xtal" : "rc";
-}
-
 // ------------------------------------------------------------- stra2us --
 
 // How long Stra2us keeps each status line: seven days, the server's
@@ -440,19 +458,19 @@ static void s2Sync() {
     // sync_ms is how long the radio was up for the PREVIOUS sync (this
     // one is not over yet): the number that turns sync_interval_s into
     // a battery cost. wakes counts deep-sleep wakes since the last reset.
-    char hb[400];
+    char hb[480];
     snprintf(hb, sizeof(hb),
         "up=%lu wall=%lu fw=marten rssi=%d "
         "tz=%.2f dst=%ld drift_s=%ld updates=%lu refresh_ms=%ld cfg=%s "
         "sync_s=%ld redraw_s=%ld offset_s=%ld advance_s=%ld rot=%ld awake_s=%ld full_s=%ld "
-        "wakes=%lu sync_ms=%ld clk=%s",
+        "wakes=%lu sync_ms=%ld chip=%s drift_ms=%ld raw_ppm=%.0f rate_ppm=%.0f",
         (unsigned long)(millis() / 1000), (unsigned long)time(nullptr),
         (int)WiFi.RSSI(),
         localOffset(time(nullptr)) / 3600.0f, g_dstRule,
         g_lastDriftS, (unsigned long)g_updates, g_lastRefreshMs, ok ? "ok" : "stale",
         g_syncIntervalS, g_redrawPeriodS, g_redrawOffsetS, g_timeAdvanceS,
         g_rotation, g_bootAwakeS, g_fullRefreshS, (unsigned long)g_wakes, g_lastSyncMs,
-        sleepClockName());
+        ESP.getChipModel(), g_lastDriftMs, g_rawPpm, g_rateValid ? g_ratePpm : 0.0f);
     int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb, HEARTBEAT_TTL_S);
 
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
@@ -461,41 +479,111 @@ static void s2Sync() {
     Serial.printf("stra2us: %s tz=%.2f dst=%ld\n", g_s2Status, g_tzStdHours, g_dstRule);
 }
 
+// --------------------------------------------------- rate compensation --
+//
+// The RC sleep oscillator makes the clock run at a steady wrong rate. Each
+// sync tells us exactly how wrong: the error that built up, divided by the
+// time it built up over. We keep a running estimate of that rate
+// (g_ratePpm, parts per million, positive = fast) and take it back out a
+// little at a time, at every wake, so the error never accumulates.
+//
+// What a sync then measures is only what compensation failed to remove.
+// So the true rate over the interval just ended is the rate we were
+// applying PLUS the leftover error per unit time; that is raw_ppm, and the
+// estimate moves halfway toward it each sync. Halfway, not all the way, so
+// one odd reading (a warm afternoon, a slow NTP reply) cannot throw the
+// estimate, while a real change is 90% absorbed within four syncs.
+//
+// The estimate lives in RTC memory. It survives deep sleep but not a
+// reset, so the first interval after a reset runs uncompensated and the
+// first sync after that sets the rate outright.
+
+static int64_t nowUs() {
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    return (int64_t)tv.tv_sec * 1000000LL + tv.tv_usec;
+}
+
+static void setUs(int64_t us) {
+    struct timeval tv = { (time_t)(us / 1000000LL), (suseconds_t)(us % 1000000LL) };
+    settimeofday(&tv, nullptr);
+}
+
+// Remove the error that has built up since the last correction. Called at
+// every wake and just before a sync measures the clock.
+static void applyRate() {
+    if (!g_rateValid || g_corrBaseUs == 0 || !timeValid()) return;
+    int64_t now = nowUs();
+    int64_t elapsed = now - g_corrBaseUs;
+    if (elapsed <= 0) return;
+    int64_t excess = (int64_t)((double)elapsed * g_ratePpm / 1e6);
+    setUs(now - excess);
+    g_corrBaseUs = now - excess;
+}
+
+// SNTP calls this at the instant it sets the clock. Capturing the moment
+// here, rather than noticing afterwards in a polling loop, is what makes
+// the drift measurement good to a few milliseconds instead of fifty.
+static volatile bool    s_ntpHit = false;
+static volatile int64_t s_ntpTrueUs = 0;      // the time NTP set
+static volatile int64_t s_ntpAtMicros = 0;    // our monotonic clock at that instant
+static void onNtp(struct timeval* tv) {
+    s_ntpAtMicros = (int64_t)esp_timer_get_time();
+    s_ntpTrueUs = (int64_t)tv->tv_sec * 1000000LL + tv->tv_usec;
+    s_ntpHit = true;
+}
+
 // ---------------------------------------------------------------- sync --
 
-// Radio up, time from NTP, Stra2us pass, radio down.
-//
-// The SNTP status is reset first and then polled, rather than just
-// checking that the clock "looks set": after the first sync the clock
-// always looks set, and the point of later syncs is to correct it.
-// drift_s is how far the sleeping clock had wandered since the last sync
-// (positive = it ran fast).
+// Radio up, time from NTP, learn the clock's rate, Stra2us pass, radio
+// down.
 static void doSync() {
     unsigned long m0 = millis();
     bool hadTime = timeValid();
-    time_t before = time(nullptr);
-    g_lastSyncTry = hadTime ? (int64_t)before : 0;
+    applyRate();
+    // Our clock's opinion of the time, tied to the monotonic microsecond
+    // counter so it can be carried forward to the instant NTP answers.
+    int64_t localUs = nowUs();
+    int64_t localAtMicros = (int64_t)esp_timer_get_time();
+    g_lastSyncTry = hadTime ? (int64_t)(localUs / 1000000LL) : 0;
 
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     while (WiFi.status() != WL_CONNECTED && millis() - m0 < 20000) delay(50);
 
     if (WiFi.status() == WL_CONNECTED) {
+        s_ntpHit = false;
+        sntp_set_time_sync_notification_cb(onNtp);
         sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
         configTime(0, 0, "pool.ntp.org", "time.nist.gov");
         unsigned long n0 = millis();
-        bool synced = false;
-        while (millis() - n0 < 15000) {
-            if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) { synced = true; break; }
-            delay(50);
-        }
-        if (synced) {
-            if (hadTime) {
-                long expected = (long)before + (long)((millis() - m0) / 1000);
-                g_lastDriftS = expected - (long)time(nullptr);
+        while (!s_ntpHit && millis() - n0 < 15000) delay(20);
+
+        if (s_ntpHit) {
+            int64_t trueUs = s_ntpTrueUs;
+            if (hadTime && g_lastSync > 0) {
+                int64_t ours = localUs + (s_ntpAtMicros - localAtMicros);
+                int64_t errUs = ours - trueUs;                  // +ve = we were ahead
+                double intervalS = (double)(trueUs / 1000000LL - g_lastSync);
+                g_lastDriftMs = (long)(errUs / 1000);
+                g_lastDriftS = (long)((errUs + (errUs >= 0 ? 500000 : -500000)) / 1000000LL);
+                // Only learn from a sane measurement: at least ten minutes
+                // of running, and an implied rate an RC oscillator could
+                // actually have. Anything else is a glitch (a reset clock,
+                // a wild NTP reply) and must not poison the estimate.
+                if (intervalS >= 600) {
+                    float residualPpm = (float)((double)errUs / intervalS);
+                    float raw = (g_rateValid ? g_ratePpm : 0.0f) + residualPpm;
+                    if (raw > -20000.0f && raw < 20000.0f) {
+                        g_rawPpm = raw;
+                        g_ratePpm = g_rateValid ? g_ratePpm + 0.5f * residualPpm : raw;
+                        g_rateValid = true;
+                    }
+                }
             }
-            g_lastSync = (int64_t)time(nullptr);
+            g_lastSync = (int64_t)(trueUs / 1000000LL);
             g_lastSyncTry = g_lastSync;
+            g_corrBaseUs = nowUs();
             s2Sync();
         } else {
             strlcpy(g_s2Status, "no_ntp", sizeof(g_s2Status));
@@ -509,7 +597,8 @@ static void doSync() {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     g_lastSyncMs = (long)(millis() - m0);
-    Serial.printf("sync took %ld ms\n", g_lastSyncMs);
+    Serial.printf("sync took %ld ms; drift %ld ms, raw %.0f ppm, applying %.0f ppm\n",
+                  g_lastSyncMs, g_lastDriftMs, g_rawPpm, g_rateValid ? g_ratePpm : 0.0f);
 }
 
 static bool syncDue() {
@@ -534,12 +623,10 @@ static void sleepFor(long secs) {
     gpio_hold_en((gpio_num_t)PIN_CS);
     gpio_hold_en((gpio_num_t)PIN_RST);
     Serial.flush();
-#ifdef HAVE_XTAL32K
-    // Keep the crystal's oscillator powered through deep sleep. It is the
-    // thing counting the sleep; if its power domain were switched off the
-    // timer would stop and the board would never wake.
-    if (rtc_clk_slow_src_get() == SOC_RTC_SLOW_CLK_SRC_XTAL32K)
-        esp_sleep_pd_config(ESP_PD_DOMAIN_XTAL32K, ESP_PD_OPTION_ON);
+#if !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
+    // Chips such as the C3 only honour per-pin holds in deep sleep once
+    // this master switch is on; the C6 holds each pin on its own.
+    gpio_deep_sleep_hold_en();
 #endif
     esp_sleep_enable_timer_wakeup((uint64_t)secs * 1000000ULL);
     esp_deep_sleep_start();
@@ -569,9 +656,13 @@ void setup() {
     SPI.setFrequency(2000000);
 
     if (cold) {
-        Serial.printf("atomichron marten: cold boot, sleep clock %s\n", sleepClockName());
+        Serial.printf("atomichron marten: cold boot on %s\n", ESP.getChipModel());
         show(-1, 0);            // --:-- until the time is known
     }
+
+    // Take out whatever the sleep clock gained or lost since the last wake,
+    // before anything reads the time.
+    applyRate();
 
     if (!timeValid() || syncDue()) doSync();
 
