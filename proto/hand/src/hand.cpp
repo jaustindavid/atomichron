@@ -47,6 +47,14 @@ static const uint8_t SEQ[8] = {
 // "cal") until a home sensor lets the firmware measure it.
 static double g_stepsPerRev = 4096.0;
 
+// Which way a positive step turns the shaft. Set to -1 on 2026-12-21: on
+// the geared clock (florence_fisher), with the motor mounted behind the
+// base plate and driving the minute hand through one gear pair, positive
+// steps ran the hands backwards. Flipping it here walks the coil sequence
+// in the other order, which is the same as swapping the motor's wires.
+// Positive steps now mean "hands move forward" on that clock.
+static const int DIRECTION = -1;
+
 static long g_pos = 0;          // where the motor is, in steps since boot
 static long g_target = 0;       // where it should be
 static int  g_posVar = 0;       // mirror of g_pos for the cloud variable
@@ -154,7 +162,7 @@ void loop() {
         unsigned long now = micros();
         if (!g_energized || now - g_lastStepUs >= g_stepUs) {
             g_pos += (g_target > g_pos) ? 1 : -1;
-            coils(SEQ[((g_pos % 8) + 8) % 8]);
+            coils(SEQ[(((DIRECTION * g_pos) % 8) + 8) % 8]);
             g_energized = true;
             g_lastStepUs = now;
             g_posVar = (int)g_pos;
