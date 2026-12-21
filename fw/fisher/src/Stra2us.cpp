@@ -281,7 +281,7 @@ Stra2us::Result Stra2us::getNumber(const char* key, double& out) {
     return fetch_(full, out);
 }
 
-int Stra2us::publish(const char* topic, const char* text) {
+int Stra2us::publish(const char* topic, const char* text, uint32_t ttlSeconds) {
     if (!secretOk_) { setErr_("secret not set"); return -1; }
 
     char uri[96];
@@ -294,8 +294,17 @@ int Stra2us::publish(const char* topic, const char* text) {
     snprintf(ts, sizeof(ts), "%lu", (unsigned long)s2Now());
     sign_(uri, (const uint8_t*)text, bodyLen, ts, sig);
 
+    // The TTL travels as a query string on the request line ONLY. The
+    // signature above, and the server's signature on its reply, both
+    // cover the bare path: the server signs and verifies request.url.path,
+    // which excludes the query. So `uri` stays exactly "/q/<topic>" for
+    // sign_() and roundTrip_(), and the query gets its own small buffer
+    // rather than being appended to it.
+    char query[24] = "";
+    if (ttlSeconds > 0) snprintf(query, sizeof(query), "?ttl=%lu", (unsigned long)ttlSeconds);
+
     int reqLen = snprintf(s_req, sizeof(s_req),
-        "POST %s HTTP/1.1\r\n"
+        "POST %s%s HTTP/1.1\r\n"
         "Host: %s:%d\r\n"
         "Content-Type: text/plain\r\n"
         "Content-Length: %u\r\n"
@@ -305,7 +314,7 @@ int Stra2us::publish(const char* topic, const char* text) {
         "Connection: close\r\n"
         "\r\n"
         "%s",
-        uri, host_, port_, (unsigned)bodyLen, clientId_, ts, sig, text);
+        uri, query, host_, port_, (unsigned)bodyLen, clientId_, ts, sig, text);
     if (reqLen >= (int)sizeof(s_req)) { setErr_("message too long"); return -1; }
 
     const uint8_t* b;

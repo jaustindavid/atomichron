@@ -456,6 +456,11 @@ static void publishStatus() {
 }
 
 #ifdef HAVE_STRA2US
+// How long Stra2us keeps each status line: seven days, the server's
+// maximum. The default is one hour, shorter than the gap between reports,
+// so without this there would never be more than one report to look at.
+static const uint32_t HEARTBEAT_TTL_S = 604800;
+
 static Stra2us g_s2(STRA2US_HOST, STRA2US_PORT, STRA2US_CLIENT_ID,
                     STRA2US_SECRET_HEX, STRA2US_APP, DEVICE_NAME);
 
@@ -535,7 +540,7 @@ static void s2Sync() {
         g_lastDriftS, g_updates, g_lastRefreshMs, ok ? "ok" : "stale",
         g_syncIntervalS, g_redrawPeriodS, g_redrawOffsetS, g_timeAdvanceS,
         g_rotation, g_bootAwakeS, g_fullRefreshS);
-    int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb);
+    int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb, HEARTBEAT_TTL_S);
 
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
     else if (st != 200) snprintf(g_s2Status, sizeof(g_s2Status), "pub:%s", g_s2.lastError());

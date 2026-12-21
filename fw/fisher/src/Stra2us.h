@@ -56,7 +56,12 @@ public:
 
     // POSTs text to a topic. Returns the HTTP status (200 on success), or
     // -1 if there was no trustworthy reply.
-    int publish(const char* topic, const char* text);
+    //
+    // ttlSeconds is how long the server keeps the message; 0 leaves it to
+    // the server's default (one hour). The server's maximum is 604800,
+    // seven days. A clock that reports every few hours needs this: at the
+    // default, each report would be gone before the next one arrived.
+    int publish(const char* topic, const char* text, uint32_t ttlSeconds = 0);
 
     // Why the last call failed; empty after a success.
     const char* lastError() const { return err_; }
