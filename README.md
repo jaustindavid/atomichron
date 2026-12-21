@@ -145,6 +145,15 @@ A sleeping clock cannot be flashed: press RESET and flash within two
 minutes. The prototypes build directly, e.g.
 `particle compile p2 proto/hand --saveTo hand.bin`.
 
+## Mechanical parts
+
+- `mech/gears/gears.py` — generates the gear train for the stepper clock
+  as DXF outlines (for Onshape) plus an assembly drawing: one 28BYJ-48
+  driving a minute hand at exactly 16 steps a minute and an hour hand at
+  12:1, on concentric shafts. Tooth size, backlash, bore fit and a
+  24-hour variant are options; run it with `--help`. Output goes to
+  `mech/gears/out/`, which is not committed.
+
 ## Stra2us
 
 Clocks read their timezone from Stra2us and report a status line to it,

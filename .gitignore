@@ -6,3 +6,6 @@ fw/*/src/creds.h
 
 # Build output. Includes per-device copies of creds.h, so it must never be committed.
 build/
+
+# Generated gear outlines; rebuild with mech/gears/gears.py
+mech/gears/out/
