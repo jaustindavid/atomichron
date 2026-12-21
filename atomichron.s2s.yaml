@@ -95,7 +95,7 @@ vars:
     range: [60, 21600]
     help: |
       After a sync fails (no Wi-Fi, no cloud), seconds to wait before
-      trying again. Each attempt holds the radio on for up to 45 s, so a
+      trying again. Has no effect after a successful sync. Each attempt holds the radio on for up to 45 s, so a
       small value drains the battery of a clock that has lost its Wi-Fi.
 
   sync_stale_s:

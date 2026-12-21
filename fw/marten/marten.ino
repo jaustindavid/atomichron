@@ -610,10 +610,22 @@ static void doSync() {
                   g_lastSyncMs, g_lastDriftMs, g_rawPpm, g_rateValid ? g_ratePpm : 0.0f);
 }
 
+// A sync is due once sync_interval_s has passed since the last SUCCESSFUL
+// one. The retry delay applies only when an attempt has failed since then
+// (g_lastSyncTry is later than g_lastSync): it stops a clock that has lost
+// its Wi-Fi from trying on every wake.
+//
+// Until 2026-12-21 the retry delay was tested unconditionally, so it also
+// held off the sync after a successful one, and a clock could never sync
+// more often than sync_retry_s (30 minutes by default) whatever
+// sync_interval_s said. It went unnoticed at the six-hour default and
+// showed up as "missing" status lines with the interval set to ten
+// minutes.
 static bool syncDue() {
     int64_t now = (int64_t)time(nullptr);
-    return now - g_lastSync >= g_syncIntervalS &&
-           now - g_lastSyncTry >= g_syncRetryS;
+    if (now - g_lastSync < g_syncIntervalS) return false;
+    bool failedSince = g_lastSyncTry > g_lastSync;
+    return !failedSince || now - g_lastSyncTry >= g_syncRetryS;
 }
 
 // --------------------------------------------------------------- sleep --

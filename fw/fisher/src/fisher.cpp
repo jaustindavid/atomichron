@@ -412,7 +412,7 @@ static long localOffset(time_t utc) {
 
 static bool   g_timeKnown   = false;
 static time_t g_lastSync    = 0;
-static time_t g_lastSyncTry = 0;        // last attempt, successful or not
+static time_t g_lastSyncTry = 0;        // when the last attempt STARTED, successful or not
 static time_t g_lastSlot    = 0;        // grid slot most recently drawn
 static int    g_lastShownMin = -1;      // -2 = dashes on screen
 static bool   g_baseValid   = false;    // a full refresh has laid the base
@@ -570,6 +570,11 @@ static void doSync() {
             long expected = (long)before + (long)((millis() - m0) / 1000);
             g_lastDriftS = expected - (long)Time.now();
             g_lastSync = Time.now();
+            // Mark the attempt as not-failed explicitly. Comparing the
+            // attempt's start time with g_lastSync is not enough: if the
+            // sync sets the clock BACK by more than the sync took, the
+            // start time would look later than the success.
+            g_lastSyncTry = g_lastSync;
             s2Sync();
         }
         publishStatus();
@@ -724,8 +729,15 @@ void loop() {
     }
 
     if (g_online) goOffline();
-    if (Time.now() - g_lastSync >= g_syncIntervalS &&
-        Time.now() - g_lastSyncTry >= g_syncRetryS) doSync();
+    // Due once sync_interval_s has passed since the last SUCCESSFUL sync.
+    // The retry delay applies only if an attempt has failed since then
+    // (g_lastSyncTry later than g_lastSync). Until 2026-12-21 it was
+    // tested unconditionally, which also held off the sync after a
+    // successful one and made sync_retry_s a floor on the interval.
+    if (Time.now() - g_lastSync >= g_syncIntervalS) {
+        bool failedSince = g_lastSyncTry > g_lastSync;
+        if (!failedSince || Time.now() - g_lastSyncTry >= g_syncRetryS) doSync();
+    }
 
     long secs = (long)(slot + g_redrawPeriodS) - (long)Time.now();
     if (secs > 1) {
