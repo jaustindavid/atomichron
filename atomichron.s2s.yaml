@@ -178,3 +178,22 @@ vars:
       Seconds the clock stays awake and connected after a boot. This is
       the only window in which a battery clock can be reflashed or its
       cloud variables read: press RESET, then act within this time.
+
+  # ---- Written by the clocks themselves -------------------------------
+
+  learned_rate_ppm:
+    type: float
+    default: 0.0
+    scope: [device]
+    range: [-20000.0, 20000.0]
+    help: |
+      A marten (ESP32) clock's own measurement of how fast its sleep
+      oscillator runs, in parts per million; positive means fast. The
+      clock WRITES this itself and reads it back after a reset, so that a
+      battery change does not cost it six hours of uncorrected drift.
+      Typical values are around +1700.
+
+      You do not normally set this. Deleting it is harmless: the clock
+      runs one interval uncorrected and then measures and stores it
+      again. It is per device only; one board's rate must never be
+      applied to another.

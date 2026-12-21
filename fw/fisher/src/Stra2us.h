@@ -54,6 +54,19 @@ public:
     // default. Here a failure means "keep what you had".
     Result getNumber(const char* key, double& out);
 
+    // The device's own storage: <app>/<device>/<key> only, with NO fall-back
+    // to the app-wide value. Stra2us is the one place a clock can keep
+    // something through a reset or a flat battery, so this is for values a
+    // clock measures about itself and wants back at its next boot. Reading
+    // an app-wide value here would be wrong: one board's measurement is
+    // not another board's.
+    Result getOwnNumber(const char* key, double& out);
+
+    // Writes a number to <app>/<device>/<key>. Returns the HTTP status
+    // (200 on success), or -1 if there was no trustworthy reply. Stored as
+    // a msgpack float64, which getNumber/getOwnNumber read back exactly.
+    int setOwnNumber(const char* key, double value);
+
     // POSTs text to a topic. Returns the HTTP status (200 on success), or
     // -1 if there was no trustworthy reply.
     //

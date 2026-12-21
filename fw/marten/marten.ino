@@ -154,6 +154,11 @@ RTC_DATA_ATTR static bool     g_rateValid    = false;
 RTC_DATA_ATTR static float    g_rawPpm       = 0;    // rate measured over the last interval
 RTC_DATA_ATTR static long     g_lastDriftMs  = 0;    // error left AFTER compensation
 RTC_DATA_ATTR static int64_t  g_corrBaseUs   = 0;    // system time when last corrected
+RTC_DATA_ATTR static long     g_lastIntervalS = 0;   // length of the interval just measured
+// The copy of the rate held in Stra2us, which is what survives a reset.
+RTC_DATA_ATTR static float    g_storedPpm    = 0;
+RTC_DATA_ATTR static bool     g_storedValid  = false;
+RTC_DATA_ATTR static bool     g_rateFromHint = false; // still running on the stored value
 RTC_DATA_ATTR static char     g_s2Status[64] = "off";
 
 // Anything after 2023 means the clock has been set at least once.
@@ -414,6 +419,45 @@ static const uint32_t HEARTBEAT_TTL_S = 604800;
 static Stra2us g_s2(STRA2US_HOST, STRA2US_PORT, STRA2US_CLIENT_ID,
                     STRA2US_SECRET_HEX, STRA2US_APP, DEVICE_NAME);
 
+// Long-term memory for the learned rate, in the clock's own Stra2us key.
+//
+// After a reset (no rate yet): read the stored value and start from it, so
+// the first six hours after a battery change are corrected too instead of
+// running ~37 s fast.
+//
+// Otherwise: write the rate back when it has moved by RATE_STORE_STEP_PPM
+// or more since the stored copy — but only when the interval it was
+// measured over was at least RATE_STORE_MIN_S. A short interval gives a
+// noisy rate (the network time it is measured against is only good to a
+// few tenths of a second), and a noisy value must not become the thing
+// the clock trusts after its next reset. In steady state this writes very
+// rarely.
+static const float RATE_STORE_STEP_PPM = 20.0f;
+static const long  RATE_STORE_MIN_S    = 1800;
+static void rememberRate() {
+    if (!g_rateValid) {
+        double v;
+        if (g_s2.getOwnNumber("learned_rate_ppm", v) == Stra2us::FOUND &&
+            v > -20000.0 && v < 20000.0) {
+            g_ratePpm = (float)v;
+            g_rateValid = true;
+            g_rateFromHint = true;
+            g_storedPpm = (float)v;
+            g_storedValid = true;
+            Serial.printf("rate: starting from stored %.0f ppm\n", g_ratePpm);
+        }
+        return;
+    }
+    if (g_lastIntervalS < RATE_STORE_MIN_S) return;
+    g_rateFromHint = false;     // a trustworthy measurement has now refined it
+    if (g_storedValid && fabsf(g_ratePpm - g_storedPpm) < RATE_STORE_STEP_PPM) return;
+    if (g_s2.setOwnNumber("learned_rate_ppm", (double)g_ratePpm) == 200) {
+        g_storedPpm = g_ratePpm;
+        g_storedValid = true;
+        Serial.printf("rate: stored %.0f ppm\n", g_ratePpm);
+    }
+}
+
 // Same pass as fisher's s2Sync(): read every setting (stopping at the
 // first failure so a dead server cannot hold the radio up), then publish
 // the status line. A failed read leaves the current value alone; only a
@@ -463,6 +507,7 @@ static void s2Sync() {
     }
     char readErr[48];
     strlcpy(readErr, g_s2.lastError(), sizeof(readErr));
+    if (ok) rememberRate();
 
     // sync_ms is how long the radio was up for the PREVIOUS sync (this
     // one is not over yet): the number that turns sync_interval_s into
@@ -472,14 +517,15 @@ static void s2Sync() {
         "up=%lu wall=%lu fw=marten rssi=%d "
         "tz=%.2f dst=%ld drift_s=%ld updates=%lu refresh_ms=%ld cfg=%s "
         "sync_s=%ld redraw_s=%ld offset_s=%ld advance_s=%ld rot=%ld awake_s=%ld full_s=%ld "
-        "wakes=%lu sync_ms=%ld chip=%s drift_ms=%ld raw_ppm=%.0f rate_ppm=%.0f",
+        "wakes=%lu sync_ms=%ld chip=%s drift_ms=%ld raw_ppm=%.0f rate_ppm=%.0f rate_src=%s",
         (unsigned long)(millis() / 1000), (unsigned long)time(nullptr),
         (int)WiFi.RSSI(),
         localOffset(time(nullptr)) / 3600.0f, g_dstRule,
         g_lastDriftS, (unsigned long)g_updates, g_lastRefreshMs, ok ? "ok" : "stale",
         g_syncIntervalS, g_redrawPeriodS, g_redrawOffsetS, g_timeAdvanceS,
         g_rotation, g_bootAwakeS, g_fullRefreshS, (unsigned long)g_wakes, g_lastSyncMs,
-        ESP.getChipModel(), g_lastDriftMs, g_rawPpm, g_rateValid ? g_ratePpm : 0.0f);
+        ESP.getChipModel(), g_lastDriftMs, g_rawPpm, g_rateValid ? g_ratePpm : 0.0f,
+        !g_rateValid ? "none" : g_rateFromHint ? "stored" : "measured");
     int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb, HEARTBEAT_TTL_S);
 
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
@@ -503,9 +549,13 @@ static void s2Sync() {
 // one odd reading (a warm afternoon, a slow NTP reply) cannot throw the
 // estimate, while a real change is 90% absorbed within four syncs.
 //
-// The estimate lives in RTC memory. It survives deep sleep but not a
-// reset, so the first interval after a reset runs uncompensated and the
-// first sync after that sets the rate outright.
+// The estimate lives in RTC memory, which survives deep sleep but not a
+// reset or a flat battery. So the clock also keeps a copy in Stra2us, as
+// its own key learned_rate_ppm, and reads it back at boot as a starting
+// point (see rememberRate). This is the board's own measurement of
+// itself, not a figure built into the firmware: a brand-new board has
+// nothing stored, runs its first interval uncompensated, and the first
+// sync after that sets the rate outright.
 
 static int64_t nowUs() {
     struct timeval tv;
@@ -574,6 +624,7 @@ static void doSync() {
                 int64_t ours = localUs + (s_ntpAtMicros - localAtMicros);
                 int64_t errUs = ours - trueUs;                  // +ve = we were ahead
                 double intervalS = (double)(trueUs / 1000000LL - g_lastSync);
+                g_lastIntervalS = (long)intervalS;
                 g_lastDriftMs = (long)(errUs / 1000);
                 g_lastDriftS = (long)((errUs + (errUs >= 0 ? 500000 : -500000)) / 1000000LL);
                 // Only learn from a sane measurement: at least ten minutes

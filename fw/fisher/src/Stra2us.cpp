@@ -281,6 +281,56 @@ Stra2us::Result Stra2us::getNumber(const char* key, double& out) {
     return fetch_(full, out);
 }
 
+Stra2us::Result Stra2us::getOwnNumber(const char* key, double& out) {
+    char full[128];
+    if (snprintf(full, sizeof(full), "%s/%s/%s", app_, device_, key) >= (int)sizeof(full)) {
+        setErr_("key too long");
+        return FAILED;
+    }
+    return fetch_(full, out);
+}
+
+int Stra2us::setOwnNumber(const char* key, double value) {
+    if (!secretOk_) { setErr_("secret not set"); return -1; }
+
+    char uri[160];
+    if (snprintf(uri, sizeof(uri), "/kv/%s/%s/%s", app_, device_, key) >= (int)sizeof(uri)) {
+        setErr_("key too long");
+        return -1;
+    }
+
+    // msgpack float64: marker 0xCB, then the IEEE-754 bits, big-endian.
+    uint8_t body[9];
+    uint64_t bits;
+    memcpy(&bits, &value, 8);
+    body[0] = 0xCB;
+    for (int i = 0; i < 8; i++) body[1 + i] = (uint8_t)(bits >> (56 - 8 * i));
+
+    char ts[16], sig[65];
+    snprintf(ts, sizeof(ts), "%lu", (unsigned long)s2Now());
+    sign_(uri, body, sizeof(body), ts, sig);
+
+    // The body is binary (it can contain zero bytes), so it is appended
+    // with memcpy after the text headers rather than through snprintf.
+    int headLen = snprintf(s_req, sizeof(s_req),
+        "POST %s HTTP/1.1\r\n"
+        "Host: %s:%d\r\n"
+        "Content-Type: application/x-msgpack\r\n"
+        "Content-Length: %u\r\n"
+        "X-Client-ID: %s\r\n"
+        "X-Timestamp: %s\r\n"
+        "X-Signature: %s\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        uri, host_, port_, (unsigned)sizeof(body), clientId_, ts, sig);
+    if (headLen + (int)sizeof(body) >= (int)sizeof(s_req)) { setErr_("request too long"); return -1; }
+    memcpy(s_req + headLen, body, sizeof(body));
+
+    const uint8_t* b;
+    size_t n;
+    return roundTrip_(uri, headLen + (int)sizeof(body), b, n);
+}
+
 int Stra2us::publish(const char* topic, const char* text, uint32_t ttlSeconds) {
     if (!secretOk_) { setErr_("secret not set"); return -1; }
 
