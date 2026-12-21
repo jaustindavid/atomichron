@@ -15,7 +15,9 @@
 // Wiring:
 //   ULN2003 driver +   -> VUSB        driver IN1 -> D2    IN3 -> D4
 //   ULN2003 driver -   -> GND         driver IN2 -> D3    IN4 -> D5
-// (Reserved for the Hall home sensor, not fitted yet: 3V3, GND, A0.)
+// Hall home sensor (TI DRV5055, analog): supply -> 3V3, ground -> GND,
+// output -> A0. Always powered on this USB-supplied clock. At the moment
+// the firmware only REPORTS it (see "hall" below); homing comes next.
 //
 // --- How it knows where the hands are --------------------------------
 // It doesn't sense them (yet). The firmware keeps a count: where the
@@ -54,7 +56,8 @@
 //   jog   "N"       move N steps WITHOUT changing the count: for nudging a
 //                   hand onto its mark before calling hands. Negative = back.
 //   hold  "1|0"     1 = stop following the time (for working on the clock)
-// Cloud variable: status
+//   hallreset ""    forget the sensor's recorded minimum and maximum
+// Cloud variables: status, hall
 
 #include "Particle.h"
 #include <time.h>
@@ -71,6 +74,7 @@ SerialLogHandler logHandler(LOG_LEVEL_INFO);
 // ------------------------------------------------------------- mechanism --
 
 static const pin_t MOTOR_PINS[4] = { D2, D3, D4, D5 };
+static const pin_t HALL_PIN = A0;
 
 // Half-step sequence for the 28BYJ-48 (IN1..IN4).
 static const uint8_t SEQ[8] = {
@@ -322,6 +326,33 @@ static void s2Sync() {
 static void s2Sync() {}
 #endif
 
+// ------------------------------------------------------------ hall sensor --
+
+// The DRV5055 is an analog sensor: its output rests at half the supply
+// (about 2048 counts of 4095 here) and swings up or down as a magnet
+// approaches, depending on the pole. For now this only watches it, so the
+// wiring and the magnet gap can be checked before any homing logic is
+// built on top: the current reading, and the lowest and highest seen
+// since the last hallreset. The extremes are what show a magnet passing —
+// a single reading taken by hand would almost always miss the peak.
+static int g_hallNow = 0, g_hallMin = 4095, g_hallMax = 0;
+static long g_hallMinPos = 0, g_hallMaxPos = 0;     // step count where each was seen
+static String g_hall = "no reading yet";
+
+static void sampleHall() {
+    // Average of four: single ADC reads on the Photon 2 are a few counts noisy.
+    int v = (analogRead(HALL_PIN) + analogRead(HALL_PIN) + analogRead(HALL_PIN) + analogRead(HALL_PIN)) / 4;
+    g_hallNow = v;
+    if (v < g_hallMin) { g_hallMin = v; g_hallMinPos = g_pos; }
+    if (v > g_hallMax) { g_hallMax = v; g_hallMaxPos = g_pos; }
+}
+
+static int fnHallReset(String) {
+    g_hallMin = 4095;
+    g_hallMax = 0;
+    return 0;
+}
+
 // ------------------------------------------------------- cloud functions --
 
 // "The hands point at HH:MM right now." Sets the count and nothing else;
@@ -373,12 +404,20 @@ void setup() {
     Particle.function("hands", fnHands);
     Particle.function("jog", fnJog);
     Particle.function("hold", fnHold);
+    Particle.function("hallreset", fnHallReset);
+    Particle.variable("hall", g_hall);
+    pinMode(HALL_PIN, INPUT);
     Particle.variable("status", g_status);
     Particle.variable("s2", g_s2Status);
 }
 
 void loop() {
     serviceMotor();
+
+    // Every 2 ms: at full speed that is about one sample per motor step,
+    // fine enough to catch the peak as the magnet goes by.
+    static unsigned long lastHall = 0;
+    if (micros() - lastHall >= 2000) { lastHall = micros(); sampleHall(); }
 
     static unsigned long lastSlow = 0;
     if (millis() - lastSlow < 250) return;
@@ -396,6 +435,9 @@ void loop() {
             s2Sync();
         }
     }
+
+    g_hall = String::format("now=%d (%.2f V)  min=%d at step %ld  max=%d at step %ld  [rest is about 2048 = 1.65 V]",
+        g_hallNow, g_hallNow * 3.3 / 4095.0, g_hallMin, g_hallMinPos, g_hallMax, g_hallMaxPos);
 
     long p = wrap(g_pos);
     time_t now = Time.now();
