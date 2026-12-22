@@ -132,6 +132,7 @@ static const Tunable TUNABLES[] = {
 static long g_pos = 0;
 static bool g_known = false;        // false until `hands` or a valid EEPROM record
 static bool g_hold = false;
+static bool g_adjust = false;       // hands being set with the buttons; see "buttons"
 
 // A move is up to two legs: an optional overshoot, then the final target.
 static long g_legTarget = 0;
@@ -429,7 +430,7 @@ static void shiftCount(long err) {
 static void passSample(bool forward) {
     // Only forward running at a trusted count is comparable with the
     // calibration; anything else starts the watch again from scratch.
-    if (!g_calValid || !g_known || !forward || g_sweepMode != SWEEP_NONE) { passReset(); return; }
+    if (!g_calValid || !g_known || !forward || g_adjust || g_sweepMode != SWEEP_NONE) { passReset(); return; }
     bool above = g_cal.sign * (readHall() - g_cal.rest) > g_cal.amp / 2;
     if (above) {
         if (g_passArmed && !g_passIn) { g_passIn = true; g_passRise = g_pos; }
@@ -584,7 +585,7 @@ static long targetSteps() {
 // up to six hours either way; the motor reverses, so "behind by eleven
 // hours" is one hour back, not eleven forward.
 static void followTime() {
-    if (!g_known || g_hold || moving() || !Time.isValid()) return;
+    if (!g_known || g_hold || g_adjust || moving() || !Time.isValid()) return;
     if (g_sweepMode != SWEEP_NONE) return;
     long delta = targetSteps() - wrap(g_pos);
     if (delta > CYCLE_STEPS / 2)  delta -= CYCLE_STEPS;
@@ -669,19 +670,135 @@ static void s2Sync() {}
 // sense pin, and each button pulls the sense pin to the ground pin through
 // its own resistor (back 4.7 k, forward 15 k, set 47 k). The reading as a
 // fraction of full scale is R/(R+10k): about 0.32, 0.60 and 0.82, and 1.0
-// with nothing pressed. The thresholds are the midpoints between those.
-// So far this only REPORTS what it sees (cloud variable `buttons`), to
-// prove the wiring before any behaviour hangs off it.
+// with nothing pressed; the thresholds are the midpoints. Measured on
+// florence, 2026-12-22: 1.04, 1.97, 2.70 and 3.27 V.
+//
+// They are how the clock is set with no phone or computer:
+//
+//   back / forward   tap: the hands move one minute. Hold: a minute every
+//                    quarter second, then after 2.5 s a continuous run.
+//   set, held 2 s    "the hands are at 12:00 now". The count is set, the
+//                    magnet is calibrated from there (two wheel turns),
+//                    and the clock then goes to the time by itself.
+//
+// Touching back or forward stops the clock following the time, so the
+// hands stay where they are put. It follows again after `set`, or after
+// ADJUST_TIMEOUT_MS with no button touched; in that case nothing was
+// learned, the count is as it was, and the next magnet pass will find the
+// hands out of place and put them back.
+//
+// 12:00 rather than "whatever the time is" because both hands on the same
+// mark is unmistakable, and it also settles which of the four 3-hour
+// slots the hands are in, which the magnet alone cannot.
+//
+// The moves are jogs (the count does not change): the same trick as the
+// `jog` function, shifting the count away from a fixed target. Shifts are
+// whole minutes, 16 steps, a multiple of the 8-step coil sequence, so the
+// coil phase is undisturbed even when a move is extended while running.
+enum Btn { BTN_NONE, BTN_SET, BTN_FWD, BTN_BACK, BTN_BAD };
+static const unsigned long ADJUST_TIMEOUT_MS = 180000;
+static const unsigned long SET_HOLD_MS = 2000, REPEAT_AFTER_MS = 400, REPEAT_EVERY_MS = 250, RUN_AFTER_MS = 2500;
+static unsigned long g_adjustMs = 0;
+static int g_btnRaw = 4095;
+static Btn g_btn = BTN_NONE;
 static String g_buttons = "no reading yet";
-static const char* buttonName(int raw) {
-    if (raw > 3736) return "none";
-    if (raw > 2917) return "set";
-    if (raw > 1883) return "forward";
-    if (raw > 650)  return "back";
-    return "SHORT? (below any button)";
+
+static Btn decodeBtn(int raw) {
+    if (raw > 3736) return BTN_NONE;
+    if (raw > 2917) return BTN_SET;
+    if (raw > 1883) return BTN_FWD;
+    if (raw > 650)  return BTN_BACK;
+    return BTN_BAD;             // lower than any button: a short, or two pressed at once
+}
+static const char* btnName(Btn b) {
+    static const char* const N[] = { "none", "set", "forward", "back", "SHORT? (below any button)" };
+    return N[b];
 }
 static int readButtons() {
     return (analogRead(BTN_PIN) + analogRead(BTN_PIN) + analogRead(BTN_PIN) + analogRead(BTN_PIN)) / 4;
+}
+
+// Ask for one more minute of travel in direction dir (+1 / -1). Returns
+// false if it cannot be added to what the motor is doing right now.
+static bool nudge(int dir) {
+    long n = dir * STEPS_PER_MINUTE;
+    if (!moving()) {
+        long believed = g_pos;
+        planMove(n);
+        g_pos = believed - n;
+        g_legTarget -= n;
+        g_finalTarget -= n;
+        return true;
+    }
+    // Already moving: lengthen the current leg, if it is going our way.
+    // A backward move's second leg runs forward to take up slack and must
+    // not be mistaken for a forward request's, nor extended backward.
+    bool overshootLeg = g_legTarget != g_finalTarget;
+    int running = (g_legTarget > g_pos) ? 1 : (g_legTarget < g_pos) ? -1 : 0;
+    if (running != dir) return false;
+    if (dir < 0 && !overshootLeg) return false;
+    if (dir > 0 && g_lastMoveSteps < 0) return false;
+    g_pos -= n;
+    return true;
+}
+
+static void setAtTwelve() {
+    g_pos = 0;
+    g_legTarget = g_finalTarget = 0;
+    g_known = true;
+    savePos();
+    g_adjust = false;
+    g_bootHomed = true;         // the calibration sweep is the check
+    passReset();
+    startSweep(SWEEP_CALIBRATE, 2 * WHEEL_STEPS);
+}
+
+static void serviceButtons() {
+    static unsigned long lastMs = 0, pressMs = 0, lastRepMs = 0;
+    static Btn cand = BTN_NONE;
+    static int same = 0;
+    static bool setDone = false;
+    unsigned long now = millis();
+    if (now - lastMs < 10) return;
+    lastMs = now;
+
+    // Debounce: a reading counts once it has decoded the same way three
+    // times running (30 ms). A press was seen to bounce to "none" for an
+    // instant on the bench, and a finger arriving sweeps through the
+    // other buttons' voltages on the way.
+    g_btnRaw = readButtons();
+    Btn b = decodeBtn(g_btnRaw);
+    if (b == cand) { if (same < 100) same++; } else { cand = b; same = 1; }
+    bool pressed = false;
+    if (same == 3 && cand != g_btn) {
+        g_btn = cand;
+        pressMs = lastRepMs = now;
+        setDone = false;
+        pressed = true;
+    }
+
+    if (g_adjust && g_btn == BTN_NONE && now - g_adjustMs > ADJUST_TIMEOUT_MS) g_adjust = false;
+    if (g_sweepMode != SWEEP_NONE) return;      // a sweep owns the motor
+
+    unsigned long held = now - pressMs;
+    if (g_btn == BTN_FWD || g_btn == BTN_BACK) {
+        int dir = (g_btn == BTN_FWD) ? 1 : -1;
+        g_adjust = true;
+        g_adjustMs = now;
+        if (pressed) {
+            nudge(dir);
+        } else if (held >= RUN_AFTER_MS) {
+            // Keep the motor fed: top up whenever less than a minute of
+            // travel is left on the current leg.
+            if (!moving() || labs(g_legTarget - g_pos) < STEPS_PER_MINUTE) nudge(dir);
+        } else if (held >= REPEAT_AFTER_MS && now - lastRepMs >= REPEAT_EVERY_MS && !moving()) {
+            lastRepMs = now;
+            nudge(dir);
+        }
+    } else if (g_btn == BTN_SET && !setDone && held >= SET_HOLD_MS && !moving()) {
+        setDone = true;
+        setAtTwelve();
+    }
 }
 
 // ------------------------------------------------------- cloud functions --
@@ -787,6 +904,7 @@ void setup() {
 
 void loop() {
     serviceMotor();
+    serviceButtons();
 
     // Every 2 ms: at full speed that is about one sample per motor step,
     // fine enough to catch the peak as the magnet goes by.
@@ -812,7 +930,9 @@ void loop() {
 
     // Settings and status: once at boot when the time is known, then every
     // sync interval, and only while the motor is idle (the calls block).
-    if (!moving() && !g_energized && Particle.connected() && Time.isValid()) {
+    // Not while the hands are being set either: buttons would go dead
+    // for the seconds the calls take.
+    if (!moving() && !g_energized && !g_adjust && Particle.connected() && Time.isValid()) {
         if (!g_bootSynced || Time.now() - g_lastSync >= g_syncIntervalS) {
             g_bootSynced = true;
             g_lastSync = Time.now();
@@ -821,10 +941,8 @@ void loop() {
         }
     }
 
-    {
-        int b = readButtons();
-        g_buttons = String::format("raw=%d (%.2f V) -> %s", b, b * 3.3 / 4095.0, buttonName(b));
-    }
+    g_buttons = String::format("raw=%d (%.2f V) -> %s%s", g_btnRaw, g_btnRaw * 3.3 / 4095.0,
+                               btnName(g_btn), g_adjust ? "  [adjusting: clock paused]" : "");
 
     g_hall = String::format("now=%d (%.2f V)  min=%d at step %ld  max=%d at step %ld  [rest is about 2048 = 1.65 V]",
         g_hallNow, g_hallNow * 3.3 / 4095.0, g_hallMin, g_hallMinPos, g_hallMax, g_hallMaxPos);
@@ -833,7 +951,7 @@ void loop() {
     time_t now = Time.now();
     time_t local = now + localOffset(now);
     g_status = String::format("%s hands=%02ld:%02ld pos=%ld target=%ld time=%02d:%02d s2=%s%s",
-        !g_known ? "NOT SET (call hands HH:MM)" : g_hold ? "hold" : moving() ? "moving" : "ok",
+        !g_known ? "NOT SET (call hands HH:MM)" : g_hold ? "hold" : g_adjust ? "adjusting" : moving() ? "moving" : "ok",
         (p / 960 == 0) ? 12L : p / 960, (p % 960) / 16, p,
         Time.isValid() ? targetSteps() : -1L,
         (int)((local % 86400) / 3600), (int)((local % 3600) / 60),
