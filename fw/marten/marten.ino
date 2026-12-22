@@ -779,6 +779,56 @@ static void sleepFor(long secs) {
 
 // ----------------------------------------------------------- lifecycle --
 
+// ------------------------------------------------------ time diagnostic --
+// Built only with `make marten DIAG=1`. Compares the two time sources
+// against the one thing here that is steadier than either: the chip's main
+// crystal, which runs whenever it is awake and is good to about 10 ppm.
+// Every round takes a fix from Stra2us and one from SNTP and prints each
+// as an offset from our own monotonic clock, relative to the first
+// Stra2us fix. A perfect source would print the same number every round
+// (bar the crystal's own drift, under a millisecond a minute); the
+// scatter from round to round is that source's jitter, and the gap
+// between the two columns is how far they disagree. The clock never
+// sleeps or draws in this mode. Not for a clock that is meant to run.
+#ifdef MARTEN_TIME_DIAG
+static const int  DIAG_ROUNDS  = 24;
+static const long DIAG_EVERY_S = 15;
+static void timeDiag() {
+    unsigned long m0 = millis();
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    while (WiFi.status() != WL_CONNECTED && millis() - m0 < 20000) delay(50);
+    delay(4000);                    // let a serial reader attach
+    Serial.printf("diag: wifi %s rssi %d\n",
+                  WiFi.status() == WL_CONNECTED ? "up" : "DOWN", (int)WiFi.RSSI());
+    bool haveBase = false;
+    int64_t base = 0;
+    for (int n = 0; n < DIAG_ROUNDS; n++) {
+        int64_t t = 0; uint32_t at = 0;
+        g_timeRttMs = -1;
+        bool s2ok = timeFromStra2us(&t, &at);
+        long rtt = g_timeRttMs;
+        // Widen the 32-bit micros() stamp to the 64-bit monotonic clock.
+        int64_t mono = esp_timer_get_time();
+        int64_t s2Off = t - (mono - (int64_t)(uint32_t)((uint32_t)mono - at));
+        if (s2ok && !haveBase) { base = s2Off; haveBase = true; }
+
+        int64_t nt = 0; uint32_t nat = 0;
+        bool ntpok = timeFromNtp(&nt, &nat);
+        int64_t ntpOff = s_ntpTrueUs - s_ntpAtMicros;
+
+        Serial.printf("diag %2d ", n);
+        if (s2ok)  Serial.printf("s2_ms=%.1f rtt=%ld ", (double)(s2Off - base) / 1000.0, rtt);
+        else       Serial.printf("s2=FAIL ");
+        if (ntpok && haveBase) Serial.printf("ntp_ms=%.1f\n", (double)(ntpOff - base) / 1000.0);
+        else                   Serial.printf("ntp=FAIL\n");
+        delay(DIAG_EVERY_S * 1000UL);
+    }
+    Serial.println("diag: done");
+    for (;;) delay(1000);
+}
+#endif
+
 void setup() {
     // A timer wake is the normal once-per-redraw restart. Anything else
     // (power-up, RESET, a crash) is a cold boot: RTC memory has just been
@@ -790,6 +840,10 @@ void setup() {
     // With no USB host attached, writes to the USB serial port would
     // otherwise wait for one; on battery that wastes time on every wake.
     Serial.setTxTimeoutMs(0);
+
+#ifdef MARTEN_TIME_DIAG
+    timeDiag();
+#endif
 
     gpio_hold_dis((gpio_num_t)PIN_CS);
     gpio_hold_dis((gpio_num_t)PIN_RST);

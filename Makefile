@@ -28,6 +28,9 @@ ARDUINO_CLI ?= arduino-cli
 # XIAO ESP32-C6 is assumed.
 MARTEN_BOARD = $(or $(shell sed -nE 's/^\#define[[:space:]]+MARTEN_BOARD[[:space:]]+([A-Za-z0-9_]+).*/\1/p' devices/$(DEVICE).h 2>/dev/null),XIAO_ESP32C6)
 MARTEN_FQBN ?= esp32:esp32:$(MARTEN_BOARD)
+# DIAG=1 builds the time-source comparison instead of a clock (see
+# timeDiag in marten.ino).
+MARTEN_DIAG  = $(if $(DIAG),--build-property compiler.cpp.extra_flags=-DMARTEN_TIME_DIAG)
 MARTEN_DIR   = build/marten-$(DEVICE)/marten
 MARTEN_OUT   = build/marten-$(DEVICE)/out
 SHARED_SRC   = Stra2us.h Stra2us.cpp hmac_sha256.h hmac_sha256.cpp sha256.h sha256.cpp
@@ -66,7 +69,7 @@ marten: check
 	cp fw/marten/marten.ino $(MARTEN_DIR)/
 	cd fw/fisher/src && cp $(SHARED_SRC) $(CURDIR)/$(MARTEN_DIR)/
 	cp devices/$(DEVICE).h $(MARTEN_DIR)/creds.h
-	$(ARDUINO_CLI) compile --fqbn $(MARTEN_FQBN) --build-path $(MARTEN_OUT) $(MARTEN_DIR)
+	$(ARDUINO_CLI) compile --fqbn $(MARTEN_FQBN) $(MARTEN_DIAG) --build-path $(MARTEN_OUT) $(MARTEN_DIR)
 
 flash-marten: marten
 	@test -n "$(PORT)" || { echo "usage: make flash-marten DEVICE=<name> PORT=/dev/cu.usbmodemXXXX"; exit 1; }
