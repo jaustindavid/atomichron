@@ -15,8 +15,14 @@
 // Wiring:
 //   ULN2003 driver +   -> VUSB        driver IN1 -> D2    IN3 -> D4
 //   ULN2003 driver -   -> GND         driver IN2 -> D3    IN4 -> D5
-// Hall home sensor (TI DRV5055, analog): supply -> 3V3, ground -> GND,
-// output -> A0. Always powered on this USB-supplied clock. A magnet in
+// Hall home sensor (TI DRV5055, analog): output -> A0, ground -> A1,
+// supply -> A2. Three buttons on a resistor ladder: sense -> A5,
+// ground -> S4, supply -> S3 (see "buttons"). The board's own GND and 3V3
+// pins are taken by the motor wiring, so A1/S4 are driven low and A2/S3
+// high to stand in for them. Fine for the ladder (0.2 mA). The sensor
+// draws several mA through pins that are not stiff supplies, so its rest
+// level sits a little off true mid-rail; calibration measures it as found.
+// The sensor is always powered on this USB-supplied clock. A magnet in
 // the underside of the intermediate wheel passes over it once per turn of
 // that wheel, which is once every 3 hours of hand travel (2880 steps).
 // See "hall sensor" below for calibration and homing.
@@ -62,7 +68,7 @@
 //   calibrate ""    sweep the magnet past the sensor, learn what it looks
 //                   like and where it sits, and save that (set hands first)
 //   home ""         sweep, find the magnet, and correct the count from it
-// Cloud variables: status, hall, hallcal
+// Cloud variables: status, hall, hallcal, buttons
 
 #include "Particle.h"
 #include <time.h>
@@ -79,7 +85,8 @@ SerialLogHandler logHandler(LOG_LEVEL_INFO);
 // ------------------------------------------------------------- mechanism --
 
 static const pin_t MOTOR_PINS[4] = { D2, D3, D4, D5 };
-static const pin_t HALL_PIN = A0;
+static const pin_t HALL_PIN = A0, HALL_GND_PIN = A1, HALL_PWR_PIN = A2;
+static const pin_t BTN_PIN = A5, BTN_GND_PIN = S4, BTN_PWR_PIN = S3;
 
 // Half-step sequence for the 28BYJ-48 (IN1..IN4).
 static const uint8_t SEQ[8] = {
@@ -168,8 +175,14 @@ static bool loadPos() {
 
 // ----------------------------------------------------------------- motor --
 
+// Which of MOTOR_PINS carries IN1..IN4. Changed with the `order` function
+// to find the right arrangement when the driver's leads may have been
+// plugged in a different order, without touching the wiring. Not saved:
+// once the working order is known it belongs in MOTOR_PINS.
+static uint8_t g_motorOrder[4] = { 0, 1, 2, 3 };
+
 static void coils(uint8_t bits) {
-    for (int i = 0; i < 4; i++) digitalWrite(MOTOR_PINS[i], (bits >> (3 - i)) & 1);
+    for (int i = 0; i < 4; i++) digitalWrite(MOTOR_PINS[g_motorOrder[i]], (bits >> (3 - i)) & 1);
 }
 
 // The gearbox holds position unpowered, and a coil left on draws 100+ mA
@@ -650,6 +663,27 @@ static void s2Sync() {
 static void s2Sync() {}
 #endif
 
+// --------------------------------------------------------------- buttons --
+//
+// Three buttons share one analog pin: 10 k from the supply pin to the
+// sense pin, and each button pulls the sense pin to the ground pin through
+// its own resistor (back 4.7 k, forward 15 k, set 47 k). The reading as a
+// fraction of full scale is R/(R+10k): about 0.32, 0.60 and 0.82, and 1.0
+// with nothing pressed. The thresholds are the midpoints between those.
+// So far this only REPORTS what it sees (cloud variable `buttons`), to
+// prove the wiring before any behaviour hangs off it.
+static String g_buttons = "no reading yet";
+static const char* buttonName(int raw) {
+    if (raw > 3736) return "none";
+    if (raw > 2917) return "set";
+    if (raw > 1883) return "forward";
+    if (raw > 650)  return "back";
+    return "SHORT? (below any button)";
+}
+static int readButtons() {
+    return (analogRead(BTN_PIN) + analogRead(BTN_PIN) + analogRead(BTN_PIN) + analogRead(BTN_PIN)) / 4;
+}
+
 // ------------------------------------------------------- cloud functions --
 
 // "The hands point at HH:MM right now." Sets the count and nothing else;
@@ -701,6 +735,20 @@ static int fnHome(String) {
     return startSweep(SWEEP_HOME, WHEEL_STEPS + 600) ? 0 : -3;
 }
 
+// "0132" etc: a permutation of the four motor pins.
+static int fnOrder(String arg) {
+    if (arg.length() != 4 || moving()) return -1;
+    uint8_t o[4]; int seen = 0;
+    for (int i = 0; i < 4; i++) {
+        int d = arg.charAt(i) - '0';
+        if (d < 0 || d > 3 || (seen & (1 << d))) return -2;
+        seen |= 1 << d;
+        o[i] = (uint8_t)d;
+    }
+    memcpy(g_motorOrder, o, 4);
+    return 0;
+}
+
 static int fnHold(String arg) {
     g_hold = arg.toInt() != 0;
     return g_hold ? 1 : 0;
@@ -718,13 +766,21 @@ void setup() {
     Particle.function("hands", fnHands);
     Particle.function("jog", fnJog);
     Particle.function("hold", fnHold);
+    Particle.function("order", fnOrder);
     Particle.function("hallreset", fnHallReset);
     Particle.function("calibrate", fnCalibrate);
     Particle.function("home", fnHome);
     Particle.variable("hall", g_hall);
     Particle.variable("hallcal", g_hallCal);
     loadCal();
+    // Stand-in supply rails (see Wiring). Low side first.
+    pinMode(HALL_GND_PIN, OUTPUT);  digitalWrite(HALL_GND_PIN, LOW);
+    pinMode(HALL_PWR_PIN, OUTPUT);  digitalWrite(HALL_PWR_PIN, HIGH);
+    pinMode(BTN_GND_PIN, OUTPUT);   digitalWrite(BTN_GND_PIN, LOW);
+    pinMode(BTN_PWR_PIN, OUTPUT);   digitalWrite(BTN_PWR_PIN, HIGH);
     pinMode(HALL_PIN, INPUT);
+    pinMode(BTN_PIN, INPUT);
+    Particle.variable("buttons", g_buttons);
     Particle.variable("status", g_status);
     Particle.variable("s2", g_s2Status);
 }
@@ -763,6 +819,11 @@ void loop() {
             Particle.syncTime();
             s2Sync();
         }
+    }
+
+    {
+        int b = readButtons();
+        g_buttons = String::format("raw=%d (%.2f V) -> %s", b, b * 3.3 / 4095.0, buttonName(b));
     }
 
     g_hall = String::format("now=%d (%.2f V)  min=%d at step %ld  max=%d at step %ld  [rest is about 2048 = 1.65 V]",
