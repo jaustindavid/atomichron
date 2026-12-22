@@ -14,6 +14,7 @@
 typedef TCPClient S2Tcp;
 static inline long s2Now() { return (long)Time.now(); }
 #else
+#include <esp_random.h>
 typedef WiFiClient S2Tcp;
 static inline long s2Now() { return (long)time(nullptr); }
 #endif
@@ -111,7 +112,7 @@ static bool headerValue(const char* headers, const char* headersEnd,
 // Each request uses its own TCP connection: the server closes after every
 // reply anyway.
 int Stra2us::roundTrip_(const char* uri, int reqLen,
-                        const uint8_t*& body, size_t& bodyLen) {
+                        const uint8_t*& body, size_t& bodyLen, bool checkFreshness) {
     body = nullptr;
     bodyLen = 0;
 
@@ -120,6 +121,10 @@ int Stra2us::roundTrip_(const char* uri, int reqLen,
         setErr_("connect failed");
         return -1;
     }
+    // Timed from here, with the connection already open: setting up the
+    // connection is not part of a request's round trip.
+    sentAtUs_ = micros();
+    firstByteUs_ = sentAtUs_;
     int sent = 0;
     while (sent < reqLen) {
         int n = tcp.write((const uint8_t*)s_req + sent, reqLen - sent);
@@ -135,7 +140,10 @@ int Stra2us::roundTrip_(const char* uri, int reqLen,
         if (avail > 0) {
             size_t room = sizeof(s_resp) - 1 - got;
             int r = tcp.read(s_resp + got, (size_t)avail < room ? (size_t)avail : room);
-            if (r > 0) got += (size_t)r;
+            if (r > 0) {
+                if (got == 0) firstByteUs_ = micros();
+                got += (size_t)r;
+            }
             s_resp[got] = '\0';
             if (headerEnd < 0) {
                 const char* sep = strstr((const char*)s_resp, "\r\n\r\n");
@@ -192,10 +200,15 @@ int Stra2us::roundTrip_(const char* uri, int reqLen,
         setErr_("bad reply signature");
         return -1;
     }
-    long skew = atol(ts) - s2Now();
-    if (skew > MAX_SKEW_S || skew < -MAX_SKEW_S) {
-        setErr_("stale reply");
-        return -1;
+    // The freshness check compares the reply's timestamp with our clock.
+    // GET /time is the one call that skips it, because there the device
+    // may not have a clock yet; its echoed nonce does the same job.
+    if (checkFreshness) {
+        long skew = atol(ts) - s2Now();
+        if (skew > MAX_SKEW_S || skew < -MAX_SKEW_S) {
+            setErr_("stale reply");
+            return -1;
+        }
     }
     err_[0] = '\0';
     return status;
@@ -329,6 +342,134 @@ int Stra2us::setOwnNumber(const char* key, double value) {
     const uint8_t* b;
     size_t n;
     return roundTrip_(uri, headLen + (int)sizeof(body), b, n);
+}
+
+// A hardware random 32-bit value, for the time request's nonce.
+static uint32_t s2Random() {
+#if defined(PLATFORM_ID)
+    return HAL_RNG_GetRandomNumber();
+#else
+    return esp_random();
+#endif
+}
+
+// Just enough msgpack to read the /time reply: a map of short string keys
+// to strings and unsigned integers. `p` is advanced past one value. Returns
+// false on anything this does not understand, so an unexpected reply fails
+// cleanly rather than being misread.
+static bool mpStr(const uint8_t*& p, const uint8_t* end, const uint8_t*& str, size_t& len) {
+    if (p >= end) return false;
+    uint8_t t = *p++;
+    if ((t & 0xE0) == 0xA0) len = t & 0x1F;
+    else if (t == 0xD9 && p < end) len = *p++;
+    else return false;
+    if (p + len > end) return false;
+    str = p;
+    p += len;
+    return true;
+}
+
+static bool mpUint(const uint8_t*& p, const uint8_t* end, uint64_t& out) {
+    if (p >= end) return false;
+    uint8_t t = *p++;
+    int n;
+    if (t <= 0x7F) { out = t; return true; }
+    else if (t == 0xCC) n = 1;
+    else if (t == 0xCD) n = 2;
+    else if (t == 0xCE) n = 4;
+    else if (t == 0xCF) n = 8;
+    else return false;
+    if (p + n > end) return false;
+    out = 0;
+    for (int i = 0; i < n; i++) out = (out << 8) | *p++;
+    return true;
+}
+
+// Skips one value of a kind the server might add later (the spec says
+// clients must ignore keys they do not recognise): nil, bool, any integer,
+// float, or string. Containers are not expected in this reply.
+static bool mpSkip(const uint8_t*& p, const uint8_t* end) {
+    if (p >= end) return false;
+    uint8_t t = *p;
+    if (t <= 0x7F || t >= 0xE0 || t == 0xC0 || t == 0xC2 || t == 0xC3) { p++; return true; }
+    if ((t & 0xE0) == 0xA0 || t == 0xD9) { const uint8_t* s; size_t l; return mpStr(p, end, s, l); }
+    int n = (t == 0xCC || t == 0xD0) ? 1 : (t == 0xCD || t == 0xD1) ? 2 :
+            (t == 0xCE || t == 0xD2 || t == 0xCA) ? 4 : (t == 0xCF || t == 0xD3 || t == 0xCB) ? 8 : -1;
+    if (n < 0 || p + 1 + n > end) return false;
+    p += 1 + n;
+    return true;
+}
+
+bool Stra2us::getTime(int64_t& serverMs, uint32_t& atMicros, long& rttMs) {
+    if (!secretOk_) { setErr_("secret not set"); return false; }
+
+    // 24 characters from the 64 the server allows: 144 bits of randomness.
+    static const char ALPHABET[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    char nonce[25];
+    for (int i = 0; i < 24; i += 4) {
+        uint32_t r = s2Random();
+        for (int k = 0; k < 4; k++) nonce[i + k] = ALPHABET[(r >> (6 * k)) & 63];
+    }
+    nonce[24] = '\0';
+
+    // The usual signature, with the nonce where the timestamp would be.
+    static const char URI[] = "/time";
+    char sig[65];
+    sign_(URI, nullptr, 0, nonce, sig);
+
+    int reqLen = snprintf(s_req, sizeof(s_req),
+        "GET %s HTTP/1.1\r\n"
+        "Host: %s:%d\r\n"
+        "X-Client-ID: %s\r\n"
+        "X-Nonce: %s\r\n"
+        "X-Signature: %s\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        URI, host_, port_, clientId_, nonce, sig);
+    if (reqLen >= (int)sizeof(s_req)) { setErr_("request too long"); return false; }
+
+    const uint8_t* b;
+    size_t n;
+    if (roundTrip_(URI, reqLen, b, n, false) != 200) return false;
+
+    const uint8_t* p = b;
+    const uint8_t* end = b + n;
+    if (p >= end || (*p & 0xF0) != 0x80) { setErr_("time reply is not a map"); return false; }
+    int pairs = *p++ & 0x0F;
+    bool haveNonce = false, haveRx = false, haveTx = false;
+    uint64_t rx = 0, tx = 0;
+    for (int i = 0; i < pairs; i++) {
+        const uint8_t* key; size_t keyLen;
+        if (!mpStr(p, end, key, keyLen)) { setErr_("bad time reply"); return false; }
+        if (keyLen == 5 && memcmp(key, "nonce", 5) == 0) {
+            const uint8_t* v; size_t vLen;
+            if (!mpStr(p, end, v, vLen)) { setErr_("bad time reply"); return false; }
+            // The whole point of the nonce: a recorded reply carries a
+            // different one and is refused here.
+            if (vLen != 24 || memcmp(v, nonce, 24) != 0) { setErr_("time reply nonce mismatch"); return false; }
+            haveNonce = true;
+        } else if (keyLen == 5 && memcmp(key, "rx_ms", 5) == 0) {
+            if (!mpUint(p, end, rx)) { setErr_("bad time reply"); return false; }
+            haveRx = true;
+        } else if (keyLen == 5 && memcmp(key, "tx_ms", 5) == 0) {
+            if (!mpUint(p, end, tx)) { setErr_("bad time reply"); return false; }
+            haveTx = true;
+        } else if (!mpSkip(p, end)) {
+            setErr_("bad time reply");
+            return false;
+        }
+    }
+    if (!haveNonce || !haveRx || !haveTx || tx < rx) { setErr_("incomplete time reply"); return false; }
+
+    // Round trip = what we waited, less what the server spent. Clamped at
+    // zero: millisecond rounding on a fast local link can make it -1.
+    long waitedMs = (long)((uint32_t)(firstByteUs_ - sentAtUs_) / 1000);
+    rttMs = waitedMs - (long)(tx - rx);
+    if (rttMs < 0) rttMs = 0;
+    serverMs = (int64_t)tx + rttMs / 2;
+    atMicros = firstByteUs_;
+    return true;
 }
 
 int Stra2us::publish(const char* topic, const char* text, uint32_t ttlSeconds) {

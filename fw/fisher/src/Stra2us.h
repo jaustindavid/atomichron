@@ -67,6 +67,25 @@ public:
     // a msgpack float64, which getNumber/getOwnNumber read back exactly.
     int setOwnNumber(const char* key, double value);
 
+    // Asks the server what time it is (GET /time). Unlike every other call
+    // this works BEFORE the device knows the time: the request carries a
+    // random nonce instead of a timestamp, and the signed reply echoes it,
+    // which is what proves the reply is fresh rather than a recording.
+    //
+    // On success returns true and reports:
+    //   serverMs   server UTC, in ms since the Unix epoch, as of the moment
+    //              the reply's first byte arrived, with half the network
+    //              round trip already added
+    //   atMicros   this device's micros() at that same moment, so the
+    //              caller can carry the time forward to "now"
+    //   rttMs      the network round trip, with the server's own processing
+    //              time taken out. The time is wrong by at most half of
+    //              this (and only if the two directions were unequal), so
+    //              callers take several samples and keep the smallest.
+    // The server's clock is taken as it is; Stra2us makes no accuracy
+    // promise. See stra2us/docs/fr_time_endpoint.md.
+    bool getTime(int64_t& serverMs, uint32_t& atMicros, long& rttMs);
+
     // POSTs text to a topic. Returns the HTTP status (200 on success), or
     // -1 if there was no trustworthy reply.
     //
@@ -82,7 +101,7 @@ public:
 private:
     Result fetch_(const char* fullKey, double& out);
     int roundTrip_(const char* uri, int reqLen,
-                   const uint8_t*& body, size_t& bodyLen);
+                   const uint8_t*& body, size_t& bodyLen, bool checkFreshness = true);
     void sign_(const char* uri, const uint8_t* body, size_t bodyLen,
                const char* ts, char outHex[65]);
     void setErr_(const char* fmt, ...);
@@ -95,4 +114,6 @@ private:
     uint8_t     secret_[32];
     bool        secretOk_;
     char        err_[48];
+    uint32_t    sentAtUs_;      // micros() when the last request was sent
+    uint32_t    firstByteUs_;   // micros() when the first reply byte arrived
 };

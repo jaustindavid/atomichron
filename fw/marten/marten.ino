@@ -159,6 +159,11 @@ RTC_DATA_ATTR static long     g_lastIntervalS = 0;   // length of the interval j
 RTC_DATA_ATTR static float    g_storedPpm    = 0;
 RTC_DATA_ATTR static bool     g_storedValid  = false;
 RTC_DATA_ATTR static bool     g_rateFromHint = false; // still running on the stored value
+// Where the last time fix came from, for the status line: "s2" (Stra2us),
+// "ntp", or "none"; and the network round trip of the sample that was used
+// (-1 when unknown, as with NTP).
+RTC_DATA_ATTR static char     g_timeSrc[6]   = "none";
+RTC_DATA_ATTR static long     g_timeRttMs    = -1;
 RTC_DATA_ATTR static char     g_s2Status[64] = "off";
 
 // Anything after 2023 means the clock has been set at least once.
@@ -512,12 +517,13 @@ static void s2Sync() {
     // sync_ms is how long the radio was up for the PREVIOUS sync (this
     // one is not over yet): the number that turns sync_interval_s into
     // a battery cost. wakes counts deep-sleep wakes since the last reset.
-    char hb[480];
+    char hb[560];
     snprintf(hb, sizeof(hb),
         "up=%lu wall=%lu fw=marten rssi=%d "
         "tz=%.2f dst=%ld drift_s=%ld updates=%lu refresh_ms=%ld cfg=%s "
         "sync_s=%ld redraw_s=%ld offset_s=%ld advance_s=%ld rot=%ld awake_s=%ld full_s=%ld "
-        "wakes=%lu sync_ms=%ld chip=%s drift_ms=%ld raw_ppm=%.0f rate_ppm=%.0f rate_src=%s",
+        "wakes=%lu sync_ms=%ld chip=%s drift_ms=%ld raw_ppm=%.0f rate_ppm=%.0f rate_src=%s "
+        "time_src=%s rtt_ms=%ld",
         (unsigned long)(millis() / 1000), (unsigned long)time(nullptr),
         (int)WiFi.RSSI(),
         localOffset(time(nullptr)) / 3600.0f, g_dstRule,
@@ -525,7 +531,8 @@ static void s2Sync() {
         g_syncIntervalS, g_redrawPeriodS, g_redrawOffsetS, g_timeAdvanceS,
         g_rotation, g_bootAwakeS, g_fullRefreshS, (unsigned long)g_wakes, g_lastSyncMs,
         ESP.getChipModel(), g_lastDriftMs, g_rawPpm, g_rateValid ? g_ratePpm : 0.0f,
-        !g_rateValid ? "none" : g_rateFromHint ? "stored" : "measured");
+        !g_rateValid ? "none" : g_rateFromHint ? "stored" : "measured",
+        g_timeSrc, g_timeRttMs);
     int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb, HEARTBEAT_TTL_S);
 
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
@@ -545,9 +552,10 @@ static void s2Sync() {
 // What a sync then measures is only what compensation failed to remove.
 // So the true rate over the interval just ended is the rate we were
 // applying PLUS the leftover error per unit time; that is raw_ppm, and the
-// estimate moves halfway toward it each sync. Halfway, not all the way, so
-// one odd reading (a warm afternoon, a slow NTP reply) cannot throw the
-// estimate, while a real change is 90% absorbed within four syncs.
+// estimate moves part of the way toward it each sync (see doSync for how
+// far). Part way, not all the way, so one odd reading (a warm afternoon,
+// a slow reply from the time source) cannot throw the estimate, while a
+// real change is absorbed over a few syncs.
 //
 // The estimate lives in RTC memory, which survives deep sleep but not a
 // reset or a flat battery. So the clock also keeps a copy in Stra2us, as
@@ -594,16 +602,63 @@ static void onNtp(struct timeval* tv) {
 
 // ---------------------------------------------------------------- sync --
 
-// Radio up, time from NTP, learn the clock's rate, Stra2us pass, radio
+// Ask Stra2us for the time. Several samples are taken and the one with the
+// shortest round trip is kept: a reply that came back quickly cannot have
+// been delayed much, so it is the most trustworthy, and the first exchange
+// after Wi-Fi comes up is often a slow one. Anything over the limit is
+// thrown away. The result is the true time (microseconds since the epoch)
+// at the instant given by our own micros() in *atMicros.
+static const int  TIME_SAMPLES    = 4;
+static const long TIME_RTT_MAX_MS = 300;
+static bool timeFromStra2us(int64_t* trueUs, uint32_t* atMicros) {
+    long bestRtt = -1;
+    for (int k = 0; k < TIME_SAMPLES; k++) {
+        int64_t ms; uint32_t at; long rtt;
+        if (!g_s2.getTime(ms, at, rtt)) {
+            // No point repeating a request the server refuses or does not
+            // know (an older server has no /time): go straight to NTP.
+            if (k == 0) return false;
+            continue;
+        }
+        if (rtt > TIME_RTT_MAX_MS) continue;
+        if (bestRtt < 0 || rtt < bestRtt) {
+            bestRtt = rtt;
+            *trueUs = ms * 1000LL;
+            *atMicros = at;
+        }
+    }
+    if (bestRtt < 0) return false;
+    g_timeRttMs = bestRtt;
+    return true;
+}
+
+// The fallback: the ESP32's built-in SNTP. One reply, with no allowance
+// for how long it took to arrive, so it is good to a few tenths of a
+// second at best. Used when Stra2us cannot give the time.
+static bool timeFromNtp(int64_t* trueUs, uint32_t* atMicros) {
+    s_ntpHit = false;
+    sntp_set_time_sync_notification_cb(onNtp);
+    sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
+    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    unsigned long n0 = millis();
+    while (!s_ntpHit && millis() - n0 < 15000) delay(20);
+    if (!s_ntpHit) return false;
+    *trueUs = s_ntpTrueUs;
+    *atMicros = (uint32_t)s_ntpAtMicros;
+    g_timeRttMs = -1;
+    return true;
+}
+
+// Radio up, get the time, learn the clock's rate, Stra2us pass, radio
 // down.
 static void doSync() {
     unsigned long m0 = millis();
     bool hadTime = timeValid();
     applyRate();
-    // Our clock's opinion of the time, tied to the monotonic microsecond
-    // counter so it can be carried forward to the instant NTP answers.
+    // Our clock's opinion of the time, tied to micros() so it can be
+    // carried forward to the instant the true time is known.
     int64_t localUs = nowUs();
-    int64_t localAtMicros = (int64_t)esp_timer_get_time();
+    uint32_t localAtMicros = micros();
     g_lastSyncTry = hadTime ? (int64_t)(localUs / 1000000LL) : 0;
 
     WiFi.mode(WIFI_STA);
@@ -611,17 +666,24 @@ static void doSync() {
     while (WiFi.status() != WL_CONNECTED && millis() - m0 < 20000) delay(50);
 
     if (WiFi.status() == WL_CONNECTED) {
-        s_ntpHit = false;
-        sntp_set_time_sync_notification_cb(onNtp);
-        sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
-        configTime(0, 0, "pool.ntp.org", "time.nist.gov");
-        unsigned long n0 = millis();
-        while (!s_ntpHit && millis() - n0 < 15000) delay(20);
+        int64_t trueUs = 0;
+        uint32_t atMicros = 0;
+        bool got = timeFromStra2us(&trueUs, &atMicros);
+        if (got) {
+            strlcpy(g_timeSrc, "s2", sizeof(g_timeSrc));
+            // Stra2us does not set the clock for us (SNTP does): carry the
+            // fix forward from the moment it was taken to now.
+            setUs(trueUs + (int64_t)(uint32_t)(micros() - atMicros));
+        } else {
+            got = timeFromNtp(&trueUs, &atMicros);
+            if (got) strlcpy(g_timeSrc, "ntp", sizeof(g_timeSrc));
+        }
 
-        if (s_ntpHit) {
-            int64_t trueUs = s_ntpTrueUs;
+        if (got) {
             if (hadTime && g_lastSync > 0) {
-                int64_t ours = localUs + (s_ntpAtMicros - localAtMicros);
+                // What our clock read at the instant of the fix, against
+                // what it should have read.
+                int64_t ours = localUs + (int64_t)(uint32_t)(atMicros - localAtMicros);
                 int64_t errUs = ours - trueUs;                  // +ve = we were ahead
                 double intervalS = (double)(trueUs / 1000000LL - g_lastSync);
                 g_lastIntervalS = (long)intervalS;
@@ -630,13 +692,24 @@ static void doSync() {
                 // Only learn from a sane measurement: at least ten minutes
                 // of running, and an implied rate an RC oscillator could
                 // actually have. Anything else is a glitch (a reset clock,
-                // a wild NTP reply) and must not poison the estimate.
+                // a wild reply) and must not poison the estimate.
                 if (intervalS >= 600) {
                     float residualPpm = (float)((double)errUs / intervalS);
                     float raw = (g_rateValid ? g_ratePpm : 0.0f) + residualPpm;
                     if (raw > -20000.0f && raw < 20000.0f) {
+                        // How far to move toward this reading depends on how
+                        // long it was measured over. The time reference has a
+                        // roughly fixed error, so a short interval gives a
+                        // noisy rate: half-way for four hours or more, less
+                        // in proportion below that, never under a tenth.
+                        // (With a flat one-half, ten-minute readings dragged
+                        // the estimate around by hundreds of ppm on the bench,
+                        // 2026-12-21.)
+                        float gain = (float)(intervalS / 14400.0);
+                        if (gain > 0.5f) gain = 0.5f;
+                        if (gain < 0.1f) gain = 0.1f;
                         g_rawPpm = raw;
-                        g_ratePpm = g_rateValid ? g_ratePpm + 0.5f * residualPpm : raw;
+                        g_ratePpm = g_rateValid ? g_ratePpm + gain * residualPpm : raw;
                         g_rateValid = true;
                     }
                 }
@@ -646,8 +719,8 @@ static void doSync() {
             g_corrBaseUs = nowUs();
             s2Sync();
         } else {
-            strlcpy(g_s2Status, "no_ntp", sizeof(g_s2Status));
-            Serial.println("sync: NTP did not answer");
+            strlcpy(g_s2Status, "no_time", sizeof(g_s2Status));
+            Serial.println("sync: no time from Stra2us or NTP");
         }
     } else {
         strlcpy(g_s2Status, "no_wifi", sizeof(g_s2Status));
@@ -657,8 +730,8 @@ static void doSync() {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     g_lastSyncMs = (long)(millis() - m0);
-    Serial.printf("sync took %ld ms; drift %ld ms, raw %.0f ppm, applying %.0f ppm\n",
-                  g_lastSyncMs, g_lastDriftMs, g_rawPpm, g_rateValid ? g_ratePpm : 0.0f);
+    Serial.printf("sync took %ld ms; time from %s (rtt %ld ms); drift %ld ms, raw %.0f ppm, applying %.0f ppm\n",
+                  g_lastSyncMs, g_timeSrc, g_timeRttMs, g_lastDriftMs, g_rawPpm, g_rateValid ? g_ratePpm : 0.0f);
 }
 
 // A sync is due once sync_interval_s has passed since the last SUCCESSFUL
