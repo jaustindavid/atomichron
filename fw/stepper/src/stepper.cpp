@@ -193,6 +193,7 @@ static void planMove(long delta) {
 }
 
 static void sweepSample();      // hall sensor section, further down
+static void passSample(bool forward);
 
 // One step at a time from loop(), so cloud functions and the network stay
 // responsive during a long catch-up.
@@ -213,6 +214,7 @@ static void serviceMotor() {
     // During a sweep, read the sensor at each position just before leaving
     // it, i.e. after the rotor has had a full step time to settle there.
     sweepSample();
+    passSample(g_legTarget > g_pos);
     g_pos += (g_legTarget > g_pos) ? 1 : -1;
     long phase = DIRECTION * g_pos;
     coils(SEQ[((phase % 8) + 8) % 8]);
@@ -367,9 +369,84 @@ static long wrapWheel(long steps) {
     return m < 0 ? m + WHEEL_STEPS : m;
 }
 
+// ----------------------------------------------------- automatic homing --
+//
+// Two things happen without being asked, once a calibration is stored:
+//
+//   At startup the clock runs one `home` sweep before it follows the time.
+//   The saved count is normally exact, so this is a check that the hands
+//   were not moved while the power was off.
+//
+//   While running, the magnet goes past the sensor by itself every three
+//   hours. Each forward step reads the sensor, and when a whole peak has
+//   gone by its centre is compared with the calibration, exactly as a
+//   sweep would, but with no extra motion of the hands.
+//
+// Neither corrects a small error. Bench, 2026-12-21, no hands and nothing
+// loading the train: six sweeps in a row disagreed by up to 22 steps, and
+// the cause was the wheel itself settling anywhere within the slack of
+// the gears (the sensor is steady to 3 counts at rest). Chasing that
+// would add error, not remove it. So a reading within HOME_DEADBAND steps
+// of the calibration is taken as "in place" and only a larger one, a real
+// slip or a moved hand, changes the count. The manual `home` command
+// always applies what it finds.
+//
+// A jog deliberately puts the hands somewhere the count does not say, so
+// the next pass will undo it: jog is for lining up before `hands` and
+// `calibrate`, in that order, not for a lasting offset.
+static const long HOME_DEADBAND = 32;               // 2 minutes on the dial
+static bool g_sweepAuto = false;                    // the sweep under way was not asked for
+static bool g_bootHomed = false;
+static bool g_passArmed = false;                    // seen below half height since the last reset
+static bool g_passIn = false;                       // inside a peak whose start was seen
+static long g_passRise = 0;
+static long g_lastPassErr = 0;
+static unsigned long g_passes = 0, g_autoFixes = 0;
+
+static void passReset() { g_passArmed = false; g_passIn = false; }
+
+static void shiftCount(long err) {
+    g_pos -= err;
+    g_legTarget -= err;
+    g_finalTarget -= err;
+    g_saveDue = true;
+}
+
+// Called by the motor code just before every step.
+static void passSample(bool forward) {
+    // Only forward running at a trusted count is comparable with the
+    // calibration; anything else starts the watch again from scratch.
+    if (!g_calValid || !g_known || !forward || g_sweepMode != SWEEP_NONE) { passReset(); return; }
+    bool above = g_cal.sign * (readHall() - g_cal.rest) > g_cal.amp / 2;
+    if (above) {
+        if (g_passArmed && !g_passIn) { g_passIn = true; g_passRise = g_pos; }
+        return;
+    }
+    g_passArmed = true;
+    if (!g_passIn) return;
+    g_passIn = false;
+    // A peak far from the calibrated width is not the magnet going by
+    // cleanly (a jog reversed in the middle of it, a glitch): ignore it.
+    long width = g_pos - g_passRise;
+    if (width < g_cal.width / 2 || width > g_cal.width * 2) return;
+    long err = wrapWheel((g_passRise + g_pos) / 2 - g_cal.phase);
+    if (err > WHEEL_STEPS / 2) err -= WHEEL_STEPS;
+    g_passes++;
+    g_lastPassErr = err;
+    if (labs(err) > HOME_DEADBAND) {
+        shiftCount(err);
+        g_lastHomeErr = err;
+        g_autoFixes++;
+    }
+    g_hallCal = String::format("pass %lu: magnet %+ld steps from calibration, %s; peak width %ld",
+                               g_passes, err, labs(err) > HOME_DEADBAND ? "count corrected" : "in place", width);
+}
+
 static void finishSweep() {
     SweepMode mode = g_sweepMode;
     g_sweepMode = SWEEP_NONE;
+    bool wasAuto = g_sweepAuto;
+    g_sweepAuto = false;
     if (g_sweepGot < g_sweepLen) {
         g_hallCal = String::format("sweep incomplete (%ld of %ld samples)", g_sweepGot, g_sweepLen);
         return;
@@ -430,12 +507,14 @@ static void finishSweep() {
     // the count is out.
     long err = wrapWheel(g_sweepStart + c[0] - g_cal.phase);
     if (err > WHEEL_STEPS / 2) err -= WHEEL_STEPS;
-    g_pos -= err;
-    g_legTarget -= err;
-    g_finalTarget -= err;
+    if (wasAuto && labs(err) <= HOME_DEADBAND) {
+        g_hallCal = String::format("startup check: magnet %+ld steps from calibration, in place; peak width %ld",
+                                   err, w[0]);
+        return;
+    }
+    shiftCount(err);
     g_lastHomeErr = err;
     g_known = true;
-    g_saveDue = true;
     g_hallCal = String::format("homed: count corrected by %+ld steps (%+.1f min on the dial); peak width %ld",
                                -err, -err / 16.0, w[0]);
 }
@@ -551,12 +630,14 @@ static void s2Sync() {
     snprintf(hb, sizeof(hb),
         "up=%lu wall=%lu fw=stepper rssi=%d tz=%.2f dst=%d cfg=%s "
         "known=%d hold=%d hands=%02ld:%02ld pos=%ld moves=%lu last_move=%ld "
-        "sync_s=%ld step_us=%ld backlash=%ld hall=%d hall_amp=%d home_err=%ld",
+        "sync_s=%ld step_us=%ld backlash=%ld hall=%d hall_amp=%d home_err=%ld "
+        "passes=%lu pass_err=%ld auto_fixes=%lu",
         (unsigned long)System.uptime(), (unsigned long)Time.now(), (int)WiFi.RSSI(),
         localOffset(Time.now()) / 3600.0f, g_dstRule, ok ? "ok" : "stale",
         (int)g_known, (int)g_hold, (p / 960 == 0) ? 12L : p / 960, (p % 960) / 16, p,
         g_moves, g_lastMoveSteps, g_syncIntervalS, g_stepUs, g_backlashSteps,
-        g_hallNow, g_calValid ? (int)g_cal.amp : 0, g_lastHomeErr);
+        g_hallNow, g_calValid ? (int)g_cal.amp : 0, g_lastHomeErr,
+        g_passes, g_lastPassErr, g_autoFixes);
     int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb, HEARTBEAT_TTL_S);
 
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
@@ -663,6 +744,13 @@ void loop() {
     // A sweep's motion has ended: work out what it saw before anything else
     // moves the hands.
     if (g_sweepMode != SWEEP_NONE && !moving()) finishSweep();
+
+    // Once per start, before following the time: check the hands against
+    // the magnet (see "automatic homing").
+    if (!g_bootHomed && g_calValid && g_known && !g_hold && !moving() && g_sweepMode == SWEEP_NONE) {
+        g_bootHomed = true;
+        g_sweepAuto = startSweep(SWEEP_HOME, WHEEL_STEPS + 600);
+    }
 
     followTime();
 
