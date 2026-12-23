@@ -79,6 +79,14 @@ PARTS = {
     # buses still run the full length.
     "R_S1": col("R_S1", 12, RX + S1, PY + 8 * G), "R_S2": col("R_S2", 12, RX + S2, PY + 8 * G),
     "R_V":  col("R_V", 16, RX + VCC, PY), "R_G":  col("R_G", 16, RX + GND, PY),
+    # Under the Photon, between its two rows: seven more columns. Two
+    # more pads for each pin on either side, and in the middle a 3V3
+    # bus, a ground bus and a second 3V3 bus. These are always 3V3,
+    # straight from the Photon, with no selector. Only wires and flat
+    # parts fit here with the Photon seated (it stands 8.5 mm up).
+    "C_L1": col("C_L1", 16, PX + 2 * G, PY), "C_L2": col("C_L2", 16, PX + 4 * G, PY),
+    "C_3A": col("C_3A", 16, PX + 6 * G, PY), "C_G": col("C_G", 16, PX + 8 * G, PY), "C_3B": col("C_3B", 16, PX + 10 * G, PY),
+    "C_R2": col("C_R2", 12, PX + 12 * G, PY + 8 * G), "C_R1": col("C_R1", 12, PX + 14 * G, PY + 8 * G),
     # VCC selectors, one per side: 3V3 - VCC - 5V, left to right.
     "JP_L": ("Connector_PinHeader_2.54mm", "PinHeader_1x03_P2.54mm_Vertical", "VCC L", (5 * G, 39 * G), (3, (9 * G, 39 * G))),
     "JP_R": ("Connector_PinHeader_2.54mm", "PinHeader_1x03_P2.54mm_Vertical", "VCC R", (33 * G, 39 * G), (3, (37 * G, 39 * G))),
@@ -94,18 +102,22 @@ PARTS = {
     "H4":   ("MountingHole", "MountingHole_3.2mm_M3", "", (W - HOLE_IN, H - HOLE_IN), None),
 }
 
-WIDTH = {"GND": 0.6, "+5V": 0.8, "VUSB": 0.8, "VIN": 0.8, "VCC_L": 0.8, "VCC_R": 0.8, "3V3": 0.5}
+# VUSB, 3V3 and ground cross the columns between pads on 2.54 mm
+# centres, where 0.5 mm is the widest trace that keeps its clearance.
+# Ground also has the copper fill on both faces.
+WIDTH = {"GND": 0.5, "+5V": 0.8, "VUSB": 0.5, "VIN": 0.8, "VCC_L": 0.8, "VCC_R": 0.8, "3V3": 0.5}
 POWER_ORDER = ["VUSB", "+5V", "VIN", "VCC_L", "VCC_R", "3V3", "GND"]
 SIGNAL_W = 0.4
 NETS = {}
 def net(name, *pins): NETS.setdefault(name, []).extend(pins)
 
 for pad, name in PHOTON.items():
-    if pad <= 16: net(name, ("A1", pad), ("L_S1", pad), ("L_S2", pad))
-    else:         net(name, ("A1", pad), ("R_S1", 29 - pad), ("R_S2", 29 - pad))
+    if pad <= 16: net(name, ("A1", pad), ("L_S1", pad), ("L_S2", pad), ("C_L1", pad), ("C_L2", pad))
+    else:         net(name, ("A1", pad), ("R_S1", 29 - pad), ("R_S2", 29 - pad), ("C_R1", 29 - pad), ("C_R2", 29 - pad))
 for k in range(1, ROWS + 1):
     net("VCC_L", ("L_V", k)); net("VCC_R", ("R_V", k))
-    net("GND", ("L_G", k), ("R_G", k))
+    net("GND", ("L_G", k), ("R_G", k), ("C_G", k))
+    net("3V3", ("C_3A", k), ("C_3B", k))
 net("3V3", ("JP_L", 1), ("JP_R", 1))
 net("VCC_L", ("JP_L", 2)); net("VCC_R", ("JP_R", 2))
 net("+5V", ("JP_L", 3), ("JP_R", 3), ("JP1", 1), ("U1", 3), ("C2", 1))
@@ -113,11 +125,14 @@ net("VUSB", ("JP1", 2))
 net("VIN", ("J_IN", 1), ("C1", 1), ("U1", 1))
 net("GND", ("J_IN", 2), ("C1", 2), ("U1", 2), ("C2", 2))
 
-# Silkscreen: text, x, y, size, angle.
+# Silkscreen: text, x, y, size, angle, and optionally "back" for the
+# underside.
 LABELS = [
-    ("phobrd2 r0", 19 * G, 22 * G, 1.2, 90),
-    ("PHOTON 2", 21.5 * G, 22 * G, 1.2, 90),
-    ("* low at boot", 24 * G, 22 * G, 0.8, 90), ("blocks start", 25.4 * G, 22 * G, 0.8, 90),
+    ("phobrd2 r0", 21 * G, 49 * G, 2.0, 0, "back"),
+    ("* = HIGH AT BOOT", 28.6 * G, 44 * G, 0.8, 0),
+    ("S", PX + 2 * G, 4.2 * G, 0.9, 0), ("S", PX + 4 * G, 4.2 * G, 0.9, 0), ("3", PX + 6 * G, 4.2 * G, 0.9, 0),
+    ("G", PX + 8 * G, 4.2 * G, 0.9, 0), ("3", PX + 10 * G, 4.2 * G, 0.9, 0),
+    ("S", PX + 12 * G, 4.2 * G, 0.9, 0), ("S", PX + 14 * G, 4.2 * G, 0.9, 0),
     ("USB", 21 * G, 2.2 * G, 1.0, 0),
     ("G", PX - GND, 4.2 * G, 0.9, 0), ("V", PX - VCC, 4.2 * G, 0.9, 0), ("S", PX - S2, 4.2 * G, 0.9, 0), ("S", PX - S1, 4.2 * G, 0.9, 0),
     ("S", RX + S1, 4.2 * G, 0.9, 0), ("S", RX + S2, 4.2 * G, 0.9, 0), ("V", RX + VCC, 4.2 * G, 0.9, 0), ("G", RX + GND, 4.2 * G, 0.9, 0),

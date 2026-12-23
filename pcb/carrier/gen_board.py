@@ -123,9 +123,11 @@ edge_line((R, 0), (W - R, 0)); edge_line((W, R), (W, H - R))
 edge_line((W - R, H), (R, H)); edge_line((0, H - R), (0, R))
 edge_arc(R, R, 180); edge_arc(W - R, R, 270); edge_arc(W - R, H - R, 0); edge_arc(R, H - R, 90)
 
-for text, x, y, size, angle in LABELS:
+for text, x, y, size, angle, *where in LABELS:
     t = pcbnew.PCB_TEXT(board)
-    t.SetText(text); t.SetPosition(P(x, y)); t.SetLayer(pcbnew.F_SilkS)
+    t.SetText(text); t.SetPosition(P(x, y))
+    t.SetLayer(pcbnew.B_SilkS if where else pcbnew.F_SilkS)
+    if where: t.SetMirrored(True)
     t.SetTextSize(pcbnew.VECTOR2I(MM(size), MM(size))); t.SetTextThickness(MM(size * 0.15))
     if angle: t.SetTextAngle(pcbnew.EDA_ANGLE(angle, pcbnew.DEGREES_T))
     board.Add(t)
