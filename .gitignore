@@ -17,3 +17,4 @@ fw/stepper/src/hmac_sha256.h
 fw/stepper/src/hmac_sha256.cpp
 fw/stepper/src/sha256.h
 fw/stepper/src/sha256.cpp
+pcb/*/out/
