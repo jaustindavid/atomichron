@@ -149,9 +149,12 @@ net("VUSB", ("JP1", 2))
 
 # Silkscreen. The footprints' own reference and value texts are hidden
 # (they land on top of each other on a board this tight) and everything
-# is labelled from here instead: text, x, y, size, angle.
+# is labelled from here instead: text, x, y, size, angle, and optionally
+# "back" for the underside.
 LABELS = [
     ("atomichron carrier r1", 27.6 * G, 23 * G, 1.0, 90),
+    ("austindavid.com/atomichron", 28 * G, 21 * G, 1.0, 90, "back"),
+    ("2026-12-23", 30 * G, 21 * G, 1.0, 90, "back"),
     ("USB", 29 * G, 2.2 * G, 1.0, 0),
     ("PHOTON 2", 30.2 * G, 23 * G, 1.2, 90),
     ("C1 220u", 9 * G, 37.5 * G, 0.8, 0),
