@@ -46,7 +46,9 @@ MM = pcbnew.FromMM
 FPLIB = "/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints"
 
 G = 1.27                    # routing grid, mm. Every 2.54 mm part sits on it.
-W, H = 74 * G, 61 * G       # 93.98 x 77.47 mm
+W, H = 66 * G, 45 * G       # 83.82 x 57.15 mm
+HOLE_IN = 3 * G             # mounting hole centres, in from both edges (3.81 mm)
+CORNER_R = HOLE_IN          # corner fillet, concentric with its mounting hole
 CLEAR = 0.2                 # copper-to-copper clearance the router keeps, mm
 VIA_D, VIA_DRILL = 0.8, 0.4
 
@@ -78,34 +80,41 @@ XH = "Connector_JST"
 def xh(n): return "JST_XH_B%dB-XH-A_1x%02d_P2.50mm_Vertical" % (n, n)
 SWITCH_FP = "SW_Tactile_SPST_Angled_PTS645Vx83-2LFS"   # PLACEHOLDER: confirm against the real part
 
+# Layout, left to right: motor 3's plug and driver with the Hall headers
+# above them and power below; the Photon 2; drivers 2 and 1 stacked, each
+# with its motor plug right beside its outputs; then the ladder resistors
+# standing parallel to the buttons on the right edge. R1 sits below the
+# Photon's antenna end. The bulk capacitor is beside the 5 V input.
+PX, PY = 21 * G, 6 * G      # Photon pad 1
 PARTS = {
-    "A1":   ("Module", "Adafruit_Feather", "Photon 2", (24 * G, 6 * G), (16, (24 * G, 36 * G))),
-    "U1":   ("Package_DIP", "DIP-16_W7.62mm_Socket", "ULN2003A", (46 * G, 18 * G), (8, (46 * G, 32 * G))),
-    "U2":   ("Package_DIP", "DIP-16_W7.62mm_Socket", "ULN2003A", (42 * G, 45 * G), (8, (28 * G, 45 * G))),
-    "U3":   ("Package_DIP", "DIP-16_W7.62mm_Socket", "ULN2003A", (16 * G, 32 * G), (8, (16 * G, 18 * G))),
-    "J_M1": (XH, xh(5), "MOTOR 1", (48 * G, 4 * G), (5, (48 * G + 10, 4 * G))),
-    "J_M2": (XH, xh(5), "MOTOR 2", (32 * G, 57 * G), (5, (32 * G + 10, 57 * G))),
-    "J_M3": (XH, xh(5), "MOTOR 3", (10 * G, 57 * G), (5, (10 * G + 10, 57 * G))),
-    "J_H1": (XH, xh(3), "HALL 1", (4 * G, 9 * G), (3, (4 * G, 9 * G + 5))),
-    "J_H2": (XH, xh(3), "HALL 2", (4 * G, 20 * G), (3, (4 * G, 20 * G + 5))),
-    "J_H3": (XH, xh(3), "HALL 3", (4 * G, 31 * G), (3, (4 * G, 31 * G + 5))),
-    "J_I2C": (XH, xh(4), "I2C", (45 * G, 57 * G), (4, (45 * G + 7.5, 57 * G))),
-    "J_PWR": (XH, xh(2), "5V IN", (23 * G, 57 * G), (2, (23 * G + 2.5, 57 * G))),
-    "JP1":  ("Connector_PinHeader_2.54mm", "PinHeader_1x02_P2.54mm_Vertical", "5V-VUSB", (44 * G, 10 * G), (2, (44 * G, 12 * G))),
-    "C1":   ("Capacitor_THT", "CP_Radial_D6.3mm_P2.50mm", "220u", (48 * G, 11 * G), (2, (48 * G + 2.5, 11 * G))),
-    "R1":   ("Resistor_THT", "R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", "10k", (20 * G, 8 * G), (2, (20 * G, 16 * G))),
-    "H1":   ("MountingHole", "MountingHole_3.2mm_M3", "", (3 * G, 3 * G), None),
-    "H2":   ("MountingHole", "MountingHole_3.2mm_M3", "", (W - 3 * G, 3 * G), None),
-    "H3":   ("MountingHole", "MountingHole_3.2mm_M3", "", (3 * G, H - 3 * G), None),
-    "H4":   ("MountingHole", "MountingHole_3.2mm_M3", "", (W - 3 * G, H - 3 * G), None),
+    "A1":   ("Module", "Adafruit_Feather", "Photon 2", (PX, PY), (16, (PX, PY + 30 * G))),
+    "U3":   ("Package_DIP", "DIP-16_W7.62mm_Socket", "ULN2003A", (17 * G, 34 * G), (8, (17 * G, 20 * G))),
+    "J_M3": (XH, xh(5), "MOTOR 3", (5 * G, 34 * G), (5, (5 * G, 34 * G - 10))),
+    "U2":   ("Package_DIP", "DIP-16_W7.62mm_Socket", "ULN2003A", (41 * G, 4 * G), (8, (41 * G, 18 * G))),
+    "J_M2": (XH, xh(5), "MOTOR 2", (52 * G, 5 * G), (5, (52 * G, 5 * G + 10))),
+    "U1":   ("Package_DIP", "DIP-16_W7.62mm_Socket", "ULN2003A", (41 * G, 23 * G), (8, (41 * G, 37 * G))),
+    "J_M1": (XH, xh(5), "MOTOR 1", (52 * G, 24 * G), (5, (52 * G, 24 * G + 10))),
+    "J_H1": (XH, xh(3), "HALL 1", (9 * G, 3 * G), (3, (9 * G + 5, 3 * G))),
+    "J_H2": (XH, xh(3), "HALL 2", (9 * G, 9 * G), (3, (9 * G + 5, 9 * G))),
+    "J_H3": (XH, xh(3), "HALL 3", (9 * G, 15 * G), (3, (9 * G + 5, 15 * G))),
+    "J_I2C": (XH, xh(4), "I2C", (41 * G, 41 * G), (4, (41 * G + 7.5, 41 * G))),
+    "J_PWR": (XH, xh(2), "5V IN", (9 * G, 41 * G), (2, (9 * G + 2.5, 41 * G))),
+    "JP1":  ("Connector_PinHeader_2.54mm", "PinHeader_1x02_P2.54mm_Vertical", "5V-VUSB", (51 * G, 17 * G), (2, (51 * G, 19 * G))),
+    "C1":   ("Capacitor_THT", "CP_Radial_D6.3mm_P2.50mm", "220u", (15.6 * G, 41 * G), (2, (15.6 * G + 2.5, 41 * G))),
+    "R1":   ("Resistor_THT", "R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", "10k", (24 * G, 43 * G), (2, (32 * G, 43 * G))),
+    "H1":   ("MountingHole", "MountingHole_3.2mm_M3", "", (HOLE_IN, HOLE_IN), None),
+    "H2":   ("MountingHole", "MountingHole_3.2mm_M3", "", (W - HOLE_IN, HOLE_IN), None),
+    "H3":   ("MountingHole", "MountingHole_3.2mm_M3", "", (HOLE_IN, H - HOLE_IN), None),
+    "H4":   ("MountingHole", "MountingHole_3.2mm_M3", "", (W - HOLE_IN, H - HOLE_IN), None),
 }
 SW_X = W - 3 * G                    # the switches' pin row; plungers point off the right edge
-SW_Y0, SW_PITCH = 18 * G, 12 * G    # first switch, and the even spacing between them
+SW_Y0, SW_PITCH = 8 * G, 12 * G     # first switch, and the even spacing between them (15.24 mm)
+R_X = 57 * G
 for k, (name, val) in enumerate(BUTTONS):
     y = SW_Y0 + k * SW_PITCH
     PARTS["SW%d" % (k + 1)] = ("Button_Switch_THT", SWITCH_FP, name, (SW_X, y), (2, (SW_X, y + 4.5)))
     PARTS["R%d" % (k + 2)] = ("Resistor_THT", "R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", val,
-                               (58 * G, y + 4 * G), (2, (66 * G, y + 4 * G)))
+                               (R_X, y - 4 * G), (2, (R_X, y + 4 * G)))
 
 # net -> [(ref, pad)], and the trace width for each power net
 WIDTH = {"GND": 0.6, "+5V": 0.8, "VUSB": 0.8, "3V3": 0.5}
@@ -134,15 +143,27 @@ for k in range(len(BUTTONS)):
 net("+5V", ("J_PWR", 1), ("JP1", 1), ("C1", 1)); net("GND", ("J_PWR", 2), ("C1", 2))
 net("VUSB", ("JP1", 2))
 
-LABELS = [  # text, x, y, size
-    ("atomichron carrier r0", 30 * G, H - 1.4, 1.0),
-    ("USB", 32 * G, 1.3, 1.0),
-    ("JP1: 5V-VUSB", 41 * G, 8 * G, 0.8),
-    ("5V IN  + -", 24 * G, 54 * G, 0.8),
-    ("I2C 3V G SDA SCL", 48 * G, 54 * G, 0.8),
-    ("HALL: 3V G S", 5 * G, 6.3 * G, 0.8),
+# Silkscreen. The footprints' own reference and value texts are hidden
+# (they land on top of each other on a board this tight) and everything
+# is labelled from here instead: text, x, y, size, angle.
+LABELS = [
+    ("atomichron carrier r1", 26 * G, 23 * G, 1.0, 90),
+    ("USB", 29 * G, 2.2 * G, 1.0, 0),
+    ("PHOTON 2", 30 * G, 23 * G, 1.2, 90),
+    ("R1 10k", 28 * G, 43 * G, 0.8, 0),
+    ("C1 220u", 16.6 * G, 36.9 * G, 0.8, 0),
+    ("M1", 52 * G, 35.6 * G, 1.0, 0), ("M2", 52 * G, 1.5 * G, 1.0, 0), ("M3", 5 * G, 22 * G, 1.0, 0),
+    ("U1 ULN2003", 44 * G, 30 * G, 0.9, 90), ("U2 ULN2003", 44 * G, 11 * G, 0.9, 90), ("U3 ULN2003", 14 * G, 27 * G, 0.9, 90),
+    ("H1", 18.4 * G, 3 * G, 0.9, 90), ("H2", 18.4 * G, 9 * G, 0.9, 90), ("H3", 18.4 * G, 15 * G, 0.9, 90),
+    ("1:3V3 2:GND 3:SIG", 3.4 * G, 12 * G, 0.8, 90),
+    ("5V IN  + -", 10 * G, 37.5 * G, 0.8, 0),
+    ("JP1 5V=USB", 53.6 * G, 18.4 * G, 0.8, 90),
+    ("I2C", 53 * G, 40 * G, 1.0, 0), ("3V G SDA SCL", 53.6 * G, 42.2 * G, 0.8, 0),
 ]
-for m in MOTORS: LABELS.append(("M%d" % m, {1: 46 * G, 2: 30 * G, 3: 8 * G}[m], {1: 4 * G, 2: 57 * G, 3: 57 * G}[m], 1.0))
+for k, (name, val) in enumerate(BUTTONS):
+    y = SW_Y0 + k * SW_PITCH
+    LABELS.append((name, 58.8 * G, y + 1.8 * G, 0.8, 90))
+    LABELS.append(("R%d %s" % (k + 2, val), R_X, y, 0.8, 90))
 
 
 # ------------------------------------------------------------------ build --
@@ -168,6 +189,8 @@ for ref, (lib, name, value, pos, fix) in PARTS.items():
                 ok = True
                 break
         if not ok: sys.exit("no rotation of %s puts pad %s at %s" % (ref, padno, want))
+    fp.Reference().SetVisible(False)
+    fp.Value().SetVisible(False)
     fps[ref] = fp
 
 netinfo = {}
@@ -183,16 +206,27 @@ for name, pins in NETS.items():
         pad.SetNet(netinfo[name])
         padnet[(ref, padno)] = name
 
-edge = pcbnew.PCB_SHAPE(board)
-edge.SetShape(pcbnew.SHAPE_T_RECT)
-edge.SetStart(P(0, 0)); edge.SetEnd(P(W, H))
-edge.SetLayer(pcbnew.Edge_Cuts); edge.SetWidth(MM(0.1))
-board.Add(edge)
+# Outline: a rectangle with each corner rounded about its mounting hole.
+def edge_line(a, b):
+    e = pcbnew.PCB_SHAPE(board)
+    e.SetShape(pcbnew.SHAPE_T_SEGMENT); e.SetStart(P(*a)); e.SetEnd(P(*b))
+    e.SetLayer(pcbnew.Edge_Cuts); e.SetWidth(MM(0.1)); board.Add(e)
+def edge_arc(cx, cy, a0):
+    e = pcbnew.PCB_SHAPE(board)
+    e.SetShape(pcbnew.SHAPE_T_ARC)
+    pt = lambda deg: P(cx + CORNER_R * math.cos(math.radians(deg)), cy + CORNER_R * math.sin(math.radians(deg)))
+    e.SetArcGeometry(pt(a0), pt(a0 + 45), pt(a0 + 90))
+    e.SetLayer(pcbnew.Edge_Cuts); e.SetWidth(MM(0.1)); board.Add(e)
+R = CORNER_R
+edge_line((R, 0), (W - R, 0)); edge_line((W, R), (W, H - R))
+edge_line((W - R, H), (R, H)); edge_line((0, H - R), (0, R))
+edge_arc(R, R, 180); edge_arc(W - R, R, 270); edge_arc(W - R, H - R, 0); edge_arc(R, H - R, 90)
 
-for text, x, y, size in LABELS:
+for text, x, y, size, angle in LABELS:
     t = pcbnew.PCB_TEXT(board)
     t.SetText(text); t.SetPosition(P(x, y)); t.SetLayer(pcbnew.F_SilkS)
     t.SetTextSize(pcbnew.VECTOR2I(MM(size), MM(size))); t.SetTextThickness(MM(size * 0.15))
+    if angle: t.SetTextAngle(pcbnew.EDA_ANGLE(angle, pcbnew.DEGREES_T))
     board.Add(t)
 
 
@@ -240,6 +274,9 @@ def point_ok(x, y, netname, half):
 
 def node_ok(i, j, netname, half):
     if i < 1 or j < 1 or i > NX - 2 or j > NY - 2: return False     # keep off the board edge
+    x, y = i * G, j * G
+    cx, cy = min(max(x, CORNER_R), W - CORNER_R), min(max(y, CORNER_R), H - CORNER_R)
+    if math.hypot(x - cx, y - cy) > CORNER_R - 1.0: return False     # and off the rounded corners
     return point_ok(i * G, j * G, netname, half)
 
 def seg_ok(a, b, netname, half):
@@ -367,10 +404,13 @@ for name, c in vias:
     board.Add(v)
 
 # Ground fill on both sides: the routed ground traces already connect
-# everything; this adds copper around them.
+# everything; this adds copper around them, joined to those traces.
 for layer in (pcbnew.F_Cu, pcbnew.B_Cu):
     z = pcbnew.ZONE(board)
     z.SetLayer(layer); z.SetNet(netinfo["GND"])
+    # Pads are joined by their traces, not by the fill: every ground pad
+    # then solders like any other, with no slab of copper wicking the heat.
+    z.SetPadConnection(pcbnew.ZONE_CONNECTION_NONE)
     o = z.Outline(); o.NewOutline()
     for x, y in ((0.5, 0.5), (W - 0.5, 0.5), (W - 0.5, H - 0.5), (0.5, H - 0.5)): o.Append(MM(x), MM(y))
     board.Add(z)
