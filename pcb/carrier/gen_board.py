@@ -88,7 +88,7 @@ SWITCH_FP = "SW_Tactile_SPST_Angled_PTS645Vx83-2LFS"   # PLACEHOLDER: confirm ag
 # 5 V input.
 PX, PY = 21 * G, 6 * G      # Photon pad 1
 PARTS = {
-    "A1":   ("Module", "Adafruit_Feather", "Photon 2", (PX, PY), (16, (PX, PY + 30 * G))),
+    "A1":   ("@spare", "Photon2_Feather", "Photon 2", (PX, PY), (16, (PX, PY + 30 * G))),
     "U3":   ("Package_DIP", "DIP-16_W7.62mm_Socket", "ULN2003A", (17 * G, 34 * G), (8, (17 * G, 20 * G))),
     "J_M3": (XH, xh(5), "MOTOR 3", (5 * G, 34 * G), (5, (5 * G, 34 * G - 10))),
     "U2":   ("Package_DIP", "DIP-16_W7.62mm_Socket", "ULN2003A", (41 * G, 4 * G), (8, (41 * G, 18 * G))),
@@ -102,6 +102,14 @@ PARTS = {
     "J_PWR": (XH, xh(2), "5V IN", (15 * G, 41 * G), (2, (15 * G + 2.5, 41 * G))),
     "JP1":  ("Connector_PinHeader_2.54mm", "PinHeader_1x02_P2.54mm_Vertical", "5V-VUSB", (22 * G, 43 * G), (2, (24 * G, 43 * G))),
     "C1":   ("Capacitor_THT", "CP_Radial_D6.3mm_P2.50mm", "220u", (8 * G, 41 * G), (2, (8 * G + 2.5, 41 * G))),
+    # A spare pad for every Photon pin, one hole inboard of its header
+    # pin. Hidden under the Photon, reachable from the back of the board
+    # or with the Photon lifted out: somewhere to tack a wire if a pin
+    # needs re-routing, and the only access to the pins this board does
+    # not otherwise use (RST, MODE, TX, D7, EN, LI+). Not meant to be
+    # fitted with headers.
+    "J_L":  ("@spare", "Spare_1x16", "", (PX + 2 * G, PY), (16, (PX + 2 * G, PY + 30 * G))),
+    "J_R":  ("@spare", "Spare_1x12", "", (PX + 14 * G, PY + 8 * G), (12, (PX + 14 * G, PY + 30 * G))),
     "H1":   ("MountingHole", "MountingHole_3.2mm_M3", "", (HOLE_IN, HOLE_IN), None),
     "H2":   ("MountingHole", "MountingHole_3.2mm_M3", "", (W - HOLE_IN, HOLE_IN), None),
     "H3":   ("MountingHole", "MountingHole_3.2mm_M3", "", (HOLE_IN, H - HOLE_IN), None),
@@ -128,7 +136,7 @@ NETS = {}
 def net(name, *pins): NETS.setdefault(name, []).extend(pins)
 
 for pad, name in PHOTON.items():
-    if name not in UNUSED: net(name, ("A1", pad))
+    net(name, ("A1", pad), ("J_L", pad) if pad <= 16 else ("J_R", 29 - pad))
 for m, pins in MOTORS.items():
     u, j = "U%d" % m, "J_M%d" % m
     for k, p in enumerate(pins):
@@ -152,9 +160,9 @@ net("VUSB", ("JP1", 2))
 # (they land on top of each other on a board this tight) and everything
 # is labelled from here instead: text, x, y, size, angle.
 LABELS = [
-    ("atomichron carrier r1", 26 * G, 23 * G, 1.0, 90),
+    ("atomichron carrier r1", 27.6 * G, 23 * G, 1.0, 90),
     ("USB", 29 * G, 2.2 * G, 1.0, 0),
-    ("PHOTON 2", 30 * G, 23 * G, 1.2, 90),
+    ("PHOTON 2", 30.2 * G, 23 * G, 1.2, 90),
     ("C1 220u", 9 * G, 37.5 * G, 0.8, 0),
     ("M1", 52 * G, 35.6 * G, 1.0, 0), ("M2", 52 * G, 1.5 * G, 1.0, 0), ("M3", 5 * G, 22 * G, 1.0, 0),
     ("U1 ULN2003", 44 * G, 30 * G, 0.9, 90), ("U2 ULN2003", 44 * G, 11 * G, 0.9, 90), ("U3 ULN2003", 14 * G, 27 * G, 0.9, 90),
@@ -164,6 +172,13 @@ LABELS = [
     ("JP1 5V=USB", 30 * G, 43 * G, 0.8, 0),
     ("I2C", 52 * G, 40 * G, 1.0, 0), ("3V G SDA SCL", 52.4 * G, 42.2 * G, 0.8, 0),
 ]
+# Pin names beside the spare pads, on both faces of the board.
+PIN_LABELS = []
+for pad, name in PHOTON.items():
+    y = PY + (pad - 1) * 2 * G if pad <= 16 else PY + (16 - (pad - 16)) * 2 * G + 0 * G
+    if pad > 16: y = PY + 30 * G - (pad - 17) * 2 * G
+    x = PX + 2 * G + 1.3 if pad <= 16 else PX + 14 * G - 1.3
+    PIN_LABELS.append((name, x, y, "left" if pad <= 16 else "right"))
 for k, (name, val) in enumerate(BUTTONS):
     y = SW_Y0 + k * SW_PITCH
     LABELS.append((name, 58.8 * G, y + 1.8 * G, 0.8, 90))
@@ -176,10 +191,48 @@ for ref, part in list(PARTS.items()):
 def P(x, y): return pcbnew.VECTOR2I(MM(x), MM(y))
 def xy(v): return (pcbnew.ToMM(v.x), pcbnew.ToMM(v.y))
 
+out_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "out")
+os.makedirs(out_dir, exist_ok=True)
+
+# The spare-pad rows are a footprint of our own, written here: a line of
+# bare plated holes on 2.54 mm centres, with no outline and no courtyard
+# (a stock pin-header footprint has both, and its courtyard would
+# collide with the Photon's, inside which these sit on purpose).
+SPARE_LIB = os.path.join(out_dir, "spare.pretty")
+os.makedirs(SPARE_LIB, exist_ok=True)
+for n in (12, 16):
+    pads = "\n".join('  (pad "%d" thru_hole circle (at 0 %.2f) (size 1.6 1.6) (drill 0.9) (layers "*.Cu" "*.Mask"))'
+                     % (k + 1, k * 2.54) for k in range(n))
+    with open(os.path.join(SPARE_LIB, "Spare_1x%d.kicad_mod" % n), "w") as f:
+        f.write('(footprint "Spare_1x%d" (version 20240108) (generator "atomichron") (layer "F.Cu")\n'
+                '  (attr through_hole exclude_from_pos_files exclude_from_bom)\n%s\n)\n' % (n, pads))
+
+# And the Photon's footprint is KiCad's Adafruit_Feather with its courtyard
+# taken off, so the spare pads inside it are not reported as a collision.
+def strip_courtyard(text):
+    out, depth, start, i = [], 0, None, 0
+    body_from = text.index("\n") + 1
+    keep = [text[:body_from]]
+    for i in range(body_from, len(text)):
+        c = text[i]
+        if c == "(":
+            if depth == 0: start = i
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                item = text[start:i + 1]
+                if "CrtYd" not in item: keep.append("\t" + item + "\n")
+            if depth < 0: break
+    return "".join(keep) + ")\n"
+src = open(os.path.join(FPLIB, "Module.pretty", "Adafruit_Feather.kicad_mod")).read()
+with open(os.path.join(SPARE_LIB, "Photon2_Feather.kicad_mod"), "w") as f:
+    f.write(strip_courtyard(src).replace('"Adafruit_Feather"', '"Photon2_Feather"', 1))
+
 board = pcbnew.BOARD()
 fps = {}
 for ref, (lib, name, value, pos, fix) in PARTS.items():
-    fp = pcbnew.FootprintLoad(os.path.join(FPLIB, lib + ".pretty"), name)
+    fp = pcbnew.FootprintLoad(SPARE_LIB if lib == "@spare" else os.path.join(FPLIB, lib + ".pretty"), name)
     fp.SetReference(ref)
     fp.SetValue(value)
     board.Add(fp)
@@ -233,6 +286,17 @@ for text, x, y, size, angle in LABELS:
     t.SetTextSize(pcbnew.VECTOR2I(MM(size), MM(size))); t.SetTextThickness(MM(size * 0.15))
     if angle: t.SetTextAngle(pcbnew.EDA_ANGLE(angle, pcbnew.DEGREES_T))
     board.Add(t)
+for text, x, y, side in PIN_LABELS:
+    for layer in (pcbnew.F_SilkS, pcbnew.B_SilkS):
+        t = pcbnew.PCB_TEXT(board)
+        t.SetText(text); t.SetPosition(P(x, y)); t.SetLayer(layer)
+        t.SetTextSize(pcbnew.VECTOR2I(MM(0.8), MM(0.8))); t.SetTextThickness(MM(0.12))
+        back = layer == pcbnew.B_SilkS
+        if back: t.SetMirrored(True)
+        # Text grows away from its pad: on the back face left and right swap.
+        grow_right = (side == "left")
+        t.SetHorizJustify(pcbnew.GR_TEXT_H_ALIGN_LEFT if grow_right != back else pcbnew.GR_TEXT_H_ALIGN_RIGHT)
+        board.Add(t)
 
 
 # ----------------------------------------------------------------- router --
@@ -419,8 +483,6 @@ for layer in (pcbnew.F_Cu, pcbnew.B_Cu):
     board.Add(z)
 pcbnew.ZONE_FILLER(board).Fill(board.Zones())
 
-out_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "out")
-os.makedirs(out_dir, exist_ok=True)
 path = os.path.join(out_dir, "carrier.kicad_pcb")
 pcbnew.SaveBoard(path, board)
 print("board %.2f x %.2f mm, %d nets, %d track segments, %d vias -> %s" % (W, H, len(NETS), len(tracks), len(vias), path))
