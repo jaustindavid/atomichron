@@ -83,8 +83,9 @@ SWITCH_FP = "SW_Tactile_SPST_Angled_PTS645Vx83-2LFS"   # PLACEHOLDER: confirm ag
 # Layout, left to right: motor 3's plug and driver with the Hall headers
 # above them and power below; the Photon 2; drivers 2 and 1 stacked, each
 # with its motor plug right beside its outputs; then the ladder resistors
-# standing parallel to the buttons on the right edge. R1 sits below the
-# Photon's antenna end. The bulk capacitor is beside the 5 V input.
+# standing parallel to the buttons on the right edge, R1 at the foot of
+# the same column. The bulk capacitor and the VUSB jumper are beside the
+# 5 V input.
 PX, PY = 21 * G, 6 * G      # Photon pad 1
 PARTS = {
     "A1":   ("Module", "Adafruit_Feather", "Photon 2", (PX, PY), (16, (PX, PY + 30 * G))),
@@ -99,9 +100,8 @@ PARTS = {
     "J_H3": (XH, xh(3), "HALL 3", (9 * G, 15 * G), (3, (9 * G + 5, 15 * G))),
     "J_I2C": (XH, xh(4), "I2C", (41 * G, 41 * G), (4, (41 * G + 7.5, 41 * G))),
     "J_PWR": (XH, xh(2), "5V IN", (9 * G, 41 * G), (2, (9 * G + 2.5, 41 * G))),
-    "JP1":  ("Connector_PinHeader_2.54mm", "PinHeader_1x02_P2.54mm_Vertical", "5V-VUSB", (51 * G, 17 * G), (2, (51 * G, 19 * G))),
+    "JP1":  ("Connector_PinHeader_2.54mm", "PinHeader_1x02_P2.54mm_Vertical", "5V-VUSB", (22 * G, 43 * G), (2, (24 * G, 43 * G))),
     "C1":   ("Capacitor_THT", "CP_Radial_D6.3mm_P2.50mm", "220u", (15.6 * G, 41 * G), (2, (15.6 * G + 2.5, 41 * G))),
-    "R1":   ("Resistor_THT", "R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", "10k", (24 * G, 43 * G), (2, (32 * G, 43 * G))),
     "H1":   ("MountingHole", "MountingHole_3.2mm_M3", "", (HOLE_IN, HOLE_IN), None),
     "H2":   ("MountingHole", "MountingHole_3.2mm_M3", "", (W - HOLE_IN, HOLE_IN), None),
     "H3":   ("MountingHole", "MountingHole_3.2mm_M3", "", (HOLE_IN, H - HOLE_IN), None),
@@ -113,8 +113,13 @@ R_X = 57 * G
 for k, (name, val) in enumerate(BUTTONS):
     y = SW_Y0 + k * SW_PITCH
     PARTS["SW%d" % (k + 1)] = ("Button_Switch_THT", SWITCH_FP, name, (SW_X, y), (2, (SW_X, y + 4.5)))
-    PARTS["R%d" % (k + 2)] = ("Resistor_THT", "R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", val,
-                               (R_X, y - 4 * G), (2, (R_X, y + 4 * G)))
+# The four ladder resistors, end to end down one column: R2..R4 in button
+# order, then the pull-up R1.
+R_Y0, R_PITCH = 3 * G, 10 * G
+for k, val in enumerate([v for _, v in BUTTONS] + ["10k"]):
+    ref = "R%d" % (k + 2) if k < len(BUTTONS) else "R1"
+    y = R_Y0 + k * R_PITCH
+    PARTS[ref] = ("Resistor_THT", "R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", val, (R_X, y), (2, (R_X, y + 8 * G)))
 
 # net -> [(ref, pad)], and the trace width for each power net
 WIDTH = {"GND": 0.6, "+5V": 0.8, "VUSB": 0.8, "3V3": 0.5}
@@ -150,20 +155,20 @@ LABELS = [
     ("atomichron carrier r1", 26 * G, 23 * G, 1.0, 90),
     ("USB", 29 * G, 2.2 * G, 1.0, 0),
     ("PHOTON 2", 30 * G, 23 * G, 1.2, 90),
-    ("R1 10k", 28 * G, 43 * G, 0.8, 0),
     ("C1 220u", 16.6 * G, 36.9 * G, 0.8, 0),
     ("M1", 52 * G, 35.6 * G, 1.0, 0), ("M2", 52 * G, 1.5 * G, 1.0, 0), ("M3", 5 * G, 22 * G, 1.0, 0),
     ("U1 ULN2003", 44 * G, 30 * G, 0.9, 90), ("U2 ULN2003", 44 * G, 11 * G, 0.9, 90), ("U3 ULN2003", 14 * G, 27 * G, 0.9, 90),
     ("H1", 18.4 * G, 3 * G, 0.9, 90), ("H2", 18.4 * G, 9 * G, 0.9, 90), ("H3", 18.4 * G, 15 * G, 0.9, 90),
     ("1:3V3 2:GND 3:SIG", 3.4 * G, 12 * G, 0.8, 90),
     ("5V IN  + -", 10 * G, 37.5 * G, 0.8, 0),
-    ("JP1 5V=USB", 53.6 * G, 18.4 * G, 0.8, 90),
-    ("I2C", 53 * G, 40 * G, 1.0, 0), ("3V G SDA SCL", 53.6 * G, 42.2 * G, 0.8, 0),
+    ("JP1 5V=USB", 30 * G, 43 * G, 0.8, 0),
+    ("I2C", 52 * G, 40 * G, 1.0, 0), ("3V G SDA SCL", 52.4 * G, 42.2 * G, 0.8, 0),
 ]
 for k, (name, val) in enumerate(BUTTONS):
     y = SW_Y0 + k * SW_PITCH
     LABELS.append((name, 58.8 * G, y + 1.8 * G, 0.8, 90))
-    LABELS.append(("R%d %s" % (k + 2, val), R_X, y, 0.8, 90))
+for ref, part in list(PARTS.items()):
+    if ref[0] == "R": LABELS.append(("%s %s" % (ref, part[2]), R_X, part[3][1] + 4 * G, 0.8, 90))
 
 
 # ------------------------------------------------------------------ build --
@@ -403,14 +408,12 @@ for name, c in vias:
     v.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
     board.Add(v)
 
-# Ground fill on both sides: the routed ground traces already connect
-# everything; this adds copper around them, joined to those traces.
+# Ground fill on both sides, on top of the routed ground traces.
 for layer in (pcbnew.F_Cu, pcbnew.B_Cu):
     z = pcbnew.ZONE(board)
     z.SetLayer(layer); z.SetNet(netinfo["GND"])
-    # Pads are joined by their traces, not by the fill: every ground pad
-    # then solders like any other, with no slab of copper wicking the heat.
-    z.SetPadConnection(pcbnew.ZONE_CONNECTION_NONE)
+    # Ground pads sit solidly in the fill (no thermal-relief spokes).
+    z.SetPadConnection(pcbnew.ZONE_CONNECTION_FULL)
     o = z.Outline(); o.NewOutline()
     for x, y in ((0.5, 0.5), (W - 0.5, 0.5), (W - 0.5, H - 0.5), (0.5, H - 0.5)): o.Append(MM(x), MM(y))
     board.Add(z)
