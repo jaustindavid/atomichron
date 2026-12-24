@@ -37,6 +37,28 @@ Output, in ./out (millimetres):
                      holes (layer HOLES), with gear and motor outlines
                      for reference (layer REF)
 
+Alignment dimples (layer MARK). The clock has no way to sense which
+three-hour slot its hands are in, so it is ASSEMBLED to a known position
+instead: each mesh between the hands gets a pair of small circles, one on
+each gear, placed so that both sit on the line between the two gear
+centres, facing each other, at one moment only. Cut them as shallow
+dimples in the front face. Seat the gears with every pair facing, fit
+the hands pointing at 12, and that is the clock's 12:00: tell the
+firmware so once (`hands 12:00`, then `calibrate`). Having a clock with
+nothing stored assume this position on first power-up is planned but not
+yet in the firmware. The pairs:
+
+    minute pinion  <->  intermediate wheel    (both in the lower layer:
+                                               line these up first, the
+                                               hour wheel covers them)
+    intermediate pinion  <->  hour wheel      (upper layer, stays visible)
+
+The two marks on the intermediate gear are at the same angle in their
+two files, so they agree only if its wheel and pinion are joined exactly
+as drawn, without turning one against the other. The marks come round
+together once every 12 hours of hand travel (24 for the 24-hour set).
+The motor gear has no mark: a stepper has no position to register.
+
 Bores. The motor gear gets the 28BYJ-48's flatted shaft (5 mm round, 3 mm
 across the flats) plus --fit. Every other gear gets a small pilot circle;
 resize those in Onshape to suit the arbors and tube you actually use.
@@ -83,6 +105,14 @@ class Gear:
         self.cx = self.cy = 0.0
         self.phase = 0.0        # angle of tooth 0's centre line
         self.bore = None        # list of closed point loops, or a radius
+        self.marks = []         # angles (in this gear's own frame) of alignment dimples
+
+    def mark_radius(self):
+        """Dimples sit just inside the root circle, clear of the teeth."""
+        return self.rf - max(1.5, self.m)
+
+    def mark_points(self):
+        return [polar(self.mark_radius(), a) for a in self.marks]
 
     def half_angle(self, radius):
         """Half the tooth's angular width at a given radius."""
@@ -140,6 +170,21 @@ def mesh(driver, driven, direction_deg):
     return d
 
 
+MARK_DIA = 1.5      # mm
+
+
+def mark_pair(driver, driven, direction_deg):
+    """An alignment dimple on each gear of a mesh, on the line of centres.
+
+    Called with the gears as drawn, i.e. in mesh in the reference
+    position: the driver's mark points at the driven gear and the driven
+    gear's mark points straight back.
+    """
+    b = math.radians(direction_deg)
+    driver.marks.append(b)
+    driven.marks.append(b + math.pi)
+
+
 def d_bore(fit, segments=24):
     """28BYJ-48 shaft: 5 mm round with two flats 3 mm apart, plus `fit`."""
     radius = (5.0 + fit) / 2.0
@@ -186,6 +231,8 @@ def write_dxf(path, gear):
             body += dxf_polyline(loop, "BORE")
     else:
         body += dxf_circle(gear.bore, "BORE")
+    for x, y in gear.mark_points():
+        body += dxf_circle_at(x, y, MARK_DIA / 2.0, "MARK")
     body += ["0", "ENDSEC", "0", "EOF"]
     with open(path, "w") as f:
         f.write("\n".join(body) + "\n")
@@ -269,6 +316,8 @@ def write_svg(path, gears):
         out.append('<circle cx="%.3f" cy="%.3f" r="%.3f" fill="none" stroke="%s" '
                    'stroke-width="0.15" stroke-dasharray="1 1"/>' % (g.cx, -g.cy, g.r, col))
         out.append('<circle cx="%.3f" cy="%.3f" r="1.2" fill="%s"/>' % (g.cx, -g.cy, col))
+        for x, y in g.mark_points():
+            out.append('<circle cx="%.3f" cy="%.3f" r="%.3f" fill="%s"/>' % (g.cx + x, -(g.cy + y), MARK_DIA / 2.0, col))
         out.append('<text x="%.3f" y="%.3f" font-size="4" font-family="sans-serif" '
                    'text-anchor="middle" fill="%s">%s %dT</text>'
                    % (g.cx, -g.cy - 2.5 - (4.5 if g.layer == 2 else 0), col, g.name, g.z))
@@ -319,6 +368,10 @@ def main():
     assert abs(hour.cx - minute.cx) < 1e-9 and abs(hour.cy - minute.cy) < 1e-9, \
         "hour wheel is not concentric with the minute pinion"
 
+    # Alignment dimples, in the position just drawn (the firmware's 12:00).
+    mark_pair(minute, iwheel, 0.0)
+    mark_pair(ipinion, hour, 180.0)
+
     gears = [motor, minute, iwheel, ipinion, hour]
     motor.bore = d_bore(args.fit)
     for g in gears[1:]:
@@ -346,6 +399,12 @@ def main():
           % (steps_per_min, "  (exact)" if abs(steps_per_min - round(steps_per_min)) < 1e-9
              else "  (not whole: the firmware must carry the remainder)"))
     print("slow hand:   1 turn per %.0f turns of the minute hand" % slow_ratio)
+    print()
+    print("alignment dimples (layer MARK, dia %.1f): angle in each gear's own file, and radius" % MARK_DIA)
+    for g in gears:
+        for a in g.marks:
+            print("  %-20s %7.2f deg   r %.2f" % (g.name, math.degrees(a) % 360.0, g.mark_radius()))
+    print("  with every pair facing across its mesh, the train is at the reference position: fit the hands at 12:00")
     print()
     print("base plate, centre axis at the origin (x, y in mm):")
     print("  centre pin              %8.2f %8.2f   dia %.1f" % (minute.cx, minute.cy, args.pin))
