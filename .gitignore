@@ -18,3 +18,7 @@ fw/stepper/src/hmac_sha256.cpp
 fw/stepper/src/sha256.h
 fw/stepper/src/sha256.cpp
 pcb/*/out/
+
+# Local Python environment and generated case models; rebuild with mech/case75/case75.py
+mech/.venv/
+mech/case75/out/
