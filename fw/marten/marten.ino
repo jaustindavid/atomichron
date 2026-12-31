@@ -188,8 +188,14 @@ RTC_DATA_ATTR static int      g_lastShownMin = -1;   // -2 = dashes on screen
 // The date on the glass (7.5" face only), packed month*1000 + day*10 +
 // weekday (0 = Sunday); -1 = none or dashes.
 RTC_DATA_ATTR static int      g_lastShownDate = -1;
-// The weather on the glass (7.5" only): (temperature + 200) * 16 + WxIcon,
-// or WX_BLANK for dashes and no picture.
+// The weather on the glass (7.5" only), packed so that anything that
+// changes the picture changes the number:
+//   bit 0      1 = the "Feels like" label is shown
+//   bit 1      unit letter: 0 = F, 1 = C
+//   bits 2-5   WxIcon
+//   bits 6+    temperature + 200, or 0 for dashes and no picture
+// WX_BLANK (negative) is dashes with no unit letter either, used when even
+// the time is unknown.
 static const int WX_BLANK = -1;
 RTC_DATA_ATTR static int      g_lastShownWx  = WX_BLANK;
 #if MARTEN_PANEL == 75
@@ -586,12 +592,17 @@ static void drawIcon(int id, int x, int y) {
             if (row[ix / 8] & (0x80 >> (ix & 7))) px(x + ix, y + iy);
 }
 
-// The band under the time: day over date on the left, then the forecast
-// picture, and the temperature on the right. `date` is packed as
-// g_lastShownDate (negative draws dashes) and `wx` as g_lastShownWx
-// (WX_BLANK draws "--" and no picture). 0x7F is the font's degree sign.
+// The band under the time. Left: day over date. Right: the temperature,
+// a degree sign with a small unit letter tucked under its ring, and
+// "Feels like" above when that is what the number is. Between them, in
+// the middle of whatever room is left, the forecast picture.
+// `date` is packed as g_lastShownDate (negative draws dashes) and `wx` as
+// g_lastShownWx. 0x7F is the font's degree sign.
 static const int BAND_RULE_Y = 312, BAND_LEFT = 40, BAND_RIGHT = 760;
-static const int ICON_X = 300, ICON_Y = 346;
+static const int BAND_BASE = 456;       // the date and the temperature stand on this
+static const int LABEL_BASE = 348;      // "Feels like"
+static const int ICON_Y = 323;          // centres the picture between rule and base
+static const int UNIT_DX = 6;           // unit letter starts this far right of the ring's middle
 static void drawBand(int date, int wx) {
     for (int y = BAND_RULE_Y; y < BAND_RULE_Y + 2; y++)
         for (int x = BAND_LEFT; x < BAND_RIGHT; x++) px(x, y);
@@ -603,19 +614,40 @@ static void drawBand(int date, int wx) {
         snprintf(md, sizeof(md), "%02d-%02d", date / 1000, (date / 10) % 100);
     }
     drawText(FONT_SMALL, BAND_LEFT, 384, day);
-    drawText(FONT_SMALL, BAND_LEFT, 456, md);
+    drawText(FONT_SMALL, BAND_LEFT, BAND_BASE, md);
+    int leftEnd = BAND_LEFT + max(textWidth(FONT_SMALL, day), textWidth(FONT_SMALL, md));
 
-    char temp[8] = "--\x7f";
-    if (wx != WX_BLANK) {
-        snprintf(temp, sizeof(temp), "%d\x7f", wx / 16 - 200);
-        drawIcon(wx % 16, ICON_X, ICON_Y);
+    bool have = wx >= 0 && (wx >> 6) != 0;
+    char num[8] = "--";
+    if (have) snprintf(num, sizeof(num), "%d", (wx >> 6) - 200);
+    char unit[2] = { (char)(wx < 0 ? '\0' : ((wx >> 1) & 1) ? 'C' : 'F'), '\0' };
+
+    // The temperature block is set against the right margin.
+    int numW = textWidth(FONT_LARGE, num);
+    int degW = textWidth(FONT_LARGE, "\x7f");
+    int unitAt = numW + degW / 2 + UNIT_DX;
+    int blockW = max(numW + degW, unitAt + textWidth(FONT_UNIT, unit));
+    int x = BAND_RIGHT - blockW;
+    drawText(FONT_LARGE, x, BAND_BASE, num);
+    drawText(FONT_LARGE, x + numW, BAND_BASE, "\x7f");
+    drawText(FONT_UNIT, x + unitAt, BAND_BASE, unit);
+
+    // The label starts over the number, unless that would run it off the
+    // right margin (a one-digit temperature is narrower than the words).
+    int rightStart = x;
+    if (have && (wx & 1)) {
+        static const char LABEL[] = "Feels like";
+        int lx = min(x, BAND_RIGHT - textWidth(FONT_LABEL, LABEL));
+        drawText(FONT_LABEL, lx, LABEL_BASE, LABEL);
+        rightStart = lx;
     }
-    drawText(FONT_LARGE, BAND_RIGHT - textWidth(FONT_LARGE, temp), 456, temp);
+    if (have)
+        drawIcon((wx >> 2) & 15, leftEnd + (rightStart - leftEnd - ICON75_SIZE) / 2, ICON_Y);
 }
 
 // What the band should say about the weather when the display reads
 // `shown` (UTC), packed as g_lastShownWx. Anything short of a forecast we
-// are sure is for that hour gives WX_BLANK.
+// are sure is for that hour gives dashes.
 static int wxFor(time_t shown) {
     int temp = 0, rain = 0;
     WxIcon icon = WXI_NONE;
@@ -623,8 +655,9 @@ static int wxFor(time_t shown) {
                            g_wxLeadS, g_wxMaxAgeS, g_wxFeels != 0, g_tempUnit != 0,
                            &temp, &icon, &rain);
     g_wxStatus = st;
-    if (st != WX_OK || temp < -199 || temp > 999) return WX_BLANK;
-    return (temp + 200) * 16 + (int)icon;
+    int unit = g_tempUnit ? 2 : 0;
+    if (st != WX_OK || temp < -199 || temp > 999) return unit;
+    return ((((temp + 200) << 4) | (int)icon) << 2) | unit | (g_wxFeels ? 1 : 0);
 }
 #endif
 

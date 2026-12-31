@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Make fw/marten/icons75.h: one-bit weather icons for the 7.5" clock face.
 
-One 112 x 112 picture for each WxIcon in wx.h (same order). They are
+One 128 x 128 picture for each WxIcon in wx.h (same order). They are
 drawn here from simple shapes at four times the size and reduced, so the
 edges come out clean; nothing is copied from an icon set.
 
@@ -13,8 +13,10 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-SIZE = 112
+SIZE = 128
+UNITS = 112     # the shapes below are laid out on a 112 x 112 grid
 SS = 4          # drawn at SS times the size, then reduced
+K = SS * SIZE / UNITS
 NAMES = ["SUN", "MOON", "SUN_CLOUD", "MOON_CLOUD", "CLOUD", "OVERCAST",
          "SHOWERS", "RAIN", "THUNDER", "SNOW", "FOG"]     # WxIcon 1..11
 
@@ -25,19 +27,19 @@ class Pad:
         self.d = ImageDraw.Draw(self.img)
 
     def circle(self, x, y, r, ink=0):
-        self.d.ellipse([(x - r) * SS, (y - r) * SS, (x + r) * SS, (y + r) * SS], fill=ink)
+        self.d.ellipse([(x - r) * K, (y - r) * K, (x + r) * K, (y + r) * K], fill=ink)
 
     def box(self, x0, y0, x1, y1, ink=0):
-        self.d.rectangle([x0 * SS, y0 * SS, x1 * SS, y1 * SS], fill=ink)
+        self.d.rectangle([x0 * K, y0 * K, x1 * K, y1 * K], fill=ink)
 
     def line(self, x0, y0, x1, y1, w, ink=0):
         """A line with round ends."""
-        self.d.line([x0 * SS, y0 * SS, x1 * SS, y1 * SS], fill=ink, width=int(w * SS))
+        self.d.line([x0 * K, y0 * K, x1 * K, y1 * K], fill=ink, width=int(w * K))
         self.circle(x0, y0, w / 2, ink)
         self.circle(x1, y1, w / 2, ink)
 
     def poly(self, pts, ink=0):
-        self.d.polygon([(x * SS, y * SS) for x, y in pts], fill=ink)
+        self.d.polygon([(x * K, y * K) for x, y in pts], fill=ink)
 
     def sun(self, cx, cy, r, ray0, ray1, w):
         self.circle(cx, cy, r)

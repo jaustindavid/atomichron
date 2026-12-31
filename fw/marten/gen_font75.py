@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Make fw/marten/font75.h: one-bit glyphs for the 7.5" clock face.
 
-Only the characters the face uses are included, at two sizes: a small
-one for the day and date, a large one for the temperature. The source
+Only the characters the face uses are included, in four sizes: one for
+the day and date, a large one for the temperature, and two small ones
+for the unit letter and the "Feels like" label. The source
 is DejaVu Sans Bold (the copy that ships with matplotlib), whose licence
 allows this: https://dejavu-fonts.github.io/License.html
 
@@ -21,7 +22,9 @@ DEGREE = "\x7f"
 FONTS = [
     # name, pixel size, characters
     ("FONT_SMALL", 77, "0123456789-ADEFHIMNORSTUW"),      # cap height about 56 px
-    ("FONT_LARGE", 130, "0123456789-" + DEGREE),          # cap height about 95 px
+    ("FONT_LARGE", 120, "0123456789-" + DEGREE),          # cap height about 87 px
+    ("FONT_UNIT", 50, "FC"),                              # the unit, under the degree sign
+    ("FONT_LABEL", 34, "Feslik "),                        # "Feels like"
 ]
 
 
@@ -29,6 +32,8 @@ def glyph(font, ch):
     real = "\u00b0" if ch == DEGREE else ch
     x0, y0, x1, y1 = font.getbbox(real, anchor="ls")      # relative to the baseline
     w, h = x1 - x0, y1 - y0
+    if w == 0 or h == 0:                                  # a space: advance only
+        return dict(c=ch, w=0, h=0, xoff=0, yoff=0, adv=round(font.getlength(real)), bits=[])
     img = Image.new("L", (w, h), 0)
     ImageDraw.Draw(img).text((-x0, -y0), real, font=font, fill=255, anchor="ls")
     rows = []
