@@ -981,7 +981,8 @@ static void s2Sync() {
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
     else if (st != 200) snprintf(g_s2Status, sizeof(g_s2Status), "pub:%s", g_s2.lastError());
     else                strlcpy(g_s2Status, "ok", sizeof(g_s2Status));
-    Serial.printf("stra2us: %s tz=%.2f dst=%ld%s\n", g_s2Status, g_tzStdHours, g_dstRule, wxField);
+    Serial.printf("stra2us: %s tz=%.2f dst=%ld%s%s\n", g_s2Status, g_tzStdHours, g_dstRule,
+                  wxField, vbatField);
 }
 
 // --------------------------------------------------- rate compensation --
