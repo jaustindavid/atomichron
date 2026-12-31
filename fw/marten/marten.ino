@@ -210,6 +210,7 @@ RTC_DATA_ATTR static uint32_t g_updates      = 0;
 RTC_DATA_ATTR static uint32_t g_wakes        = 0;
 RTC_DATA_ATTR static long     g_lastDriftS   = 0;
 RTC_DATA_ATTR static long     g_lastRefreshMs = 0;
+RTC_DATA_ATTR static long     g_lastNapMs    = 0;    // of that, spent in light sleep
 RTC_DATA_ATTR static long     g_lastSyncMs   = 0;    // radio-on time of the last sync
 
 // Rate compensation (see the section of that name further down).
@@ -274,6 +275,65 @@ static long waitIdle(unsigned long timeoutMs) {
         delay(2);
     }
     return (long)(millis() - start);
+}
+
+// --- Sleeping through the refresh ---------------------------------------
+// A refresh takes the panel 1.6 s (quick) to 2.6 s (full), and all the
+// processor has to do meanwhile is wait for BUSY. Waiting at full power
+// was most of what an update cost, so on battery wakes it light-sleeps
+// instead and lets the BUSY pin (or a timeout) wake it.
+//
+// Not after a cold boot: light sleep takes the USB port down, and the
+// cold-boot awake window exists so that an upload can get in. That also
+// means a board that misbehaves here can always be reflashed after RESET.
+static bool g_canNap = false;               // set in setup()
+
+// The panel's control lines are latched for the duration, as they are for
+// deep sleep, in case the chip lets its pins go while it sleeps.
+static void napHold(bool on) {
+    const int pins[] = { PIN_CS, PIN_RST, PIN_PWR };
+    for (int pin : pins) {
+        if (pin < 0) continue;
+        if (on) gpio_hold_en((gpio_num_t)pin); else gpio_hold_dis((gpio_num_t)pin);
+    }
+}
+
+// delay(), asleep when allowed.
+static void napMs(unsigned long ms) {
+    if (!g_canNap) { delay(ms); return; }
+    Serial.flush();
+    napHold(true);
+    esp_sleep_enable_timer_wakeup((uint64_t)ms * 1000ULL);
+    if (esp_light_sleep_start() != ESP_OK) delay(ms);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    napHold(false);
+    g_lastNapMs += (long)ms;
+}
+
+// waitIdle(), asleep when allowed. Wakes on the BUSY pin reaching its idle
+// level, or at the timeout. Returns ms waited, or -1 on timeout.
+static long waitIdleNap(unsigned long timeoutMs) {
+    if (!g_canNap) return waitIdle(timeoutMs);
+    unsigned long start = millis();
+    Serial.flush();
+    napHold(true);
+    gpio_wakeup_enable((gpio_num_t)PIN_BUSY,
+                       BUSY_WHEN == HIGH ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
+    esp_sleep_enable_gpio_wakeup();
+    while (digitalRead(PIN_BUSY) == BUSY_WHEN) {
+        unsigned long used = millis() - start;
+        if (used >= timeoutMs) break;
+        esp_sleep_enable_timer_wakeup((uint64_t)(timeoutMs - used) * 1000ULL);
+        // If the chip declines to sleep, this degrades to the ordinary
+        // polling wait rather than spinning.
+        if (esp_light_sleep_start() != ESP_OK) delay(2);
+    }
+    gpio_wakeup_disable((gpio_num_t)PIN_BUSY);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    napHold(false);
+    long took = (long)(millis() - start);
+    g_lastNapMs += took;
+    return digitalRead(PIN_BUSY) == BUSY_WHEN ? -1 : took;
 }
 
 static void writeRam(uint8_t ramCmd) {
@@ -343,7 +403,7 @@ static long panelFull() {
     cmd(0x22); data(0xF7);
     cmd(0x20);
     delay(10);
-    long took = waitIdle(15000);
+    long took = waitIdleNap(15000);
     panelSleep();
     return took;
 }
@@ -370,7 +430,7 @@ static long panelPartial() {
     cmd(0x22); data(0x0F);
     cmd(0x20);
     delay(5);
-    long took = waitIdle(5000);
+    long took = waitIdleNap(5000);
     panelSleep();
     return took;
 }
@@ -433,8 +493,8 @@ static void panelSleep() {
 
 static long panelRefresh(unsigned long timeoutMs) {
     cmd(0x12);
-    delay(100);                             // BUSY takes a moment to drop
-    long took = waitIdle(timeoutMs);
+    napMs(100);                             // BUSY takes a moment to drop
+    long took = waitIdleNap(timeoutMs);
     panelSleep();
     return took < 0 ? took : took + 100;
 }
@@ -700,6 +760,7 @@ static void show(int hh, int mm, long bucket = -1, int date = -1, int wx = WX_BL
     }
 #endif
     drawFace(key, date, wx);
+    g_lastNapMs = 0;
     g_lastRefreshMs = full ? panelFull() : panelPartial();
     g_baseValid = true;
     g_lastShownMin = key;
@@ -871,7 +932,7 @@ static void s2Sync() {
         "tz=%.2f dst=%ld drift_s=%ld updates=%lu refresh_ms=%ld cfg=%s "
         "sync_s=%ld redraw_s=%ld offset_s=%ld advance_s=%ld rot=%ld awake_s=%ld full_s=%ld "
         "wakes=%lu sync_ms=%ld chip=%s drift_ms=%ld raw_ppm=%.0f rate_ppm=%.0f rate_src=%s "
-        "time_src=%s rtt_ms=%ld%s",
+        "time_src=%s rtt_ms=%ld nap_ms=%ld%s",
         (unsigned long)(millis() / 1000), (unsigned long)time(nullptr),
         (int)WiFi.RSSI(),
         localOffset(time(nullptr)) / 3600.0f, g_dstRule,
@@ -880,7 +941,7 @@ static void s2Sync() {
         g_rotation, g_bootAwakeS, g_fullRefreshS, (unsigned long)g_wakes, g_lastSyncMs,
         ESP.getChipModel(), g_lastDriftMs, g_rawPpm, g_rateValid ? g_ratePpm : 0.0f,
         !g_rateValid ? "none" : g_rateFromHint ? "stored" : "measured",
-        g_timeSrc, g_timeRttMs, wxField);
+        g_timeSrc, g_timeRttMs, g_lastNapMs, wxField);
     int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb, HEARTBEAT_TTL_S);
 
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
@@ -1186,6 +1247,7 @@ void setup() {
     // (power-up, RESET, a crash) is a cold boot: RTC memory has just been
     // re-initialised, so there is no time, no settings and no known image.
     bool cold = esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER;
+    g_canNap = !cold;       // see "Sleeping through the refresh"
     if (!cold) g_wakes++;
 
     Serial.begin(115200);
