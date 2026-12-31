@@ -91,6 +91,8 @@
 #endif
 #if MARTEN_PANEL == 75
 #include "font75.h"     // letters and digits for the band under the time
+#include "icons75.h"    // weather pictures
+#include "wx.h"         // reading the forecast (docs/wx-job-spec.md)
 #endif
 
 // ---------------------------------------------------------------- pins --
@@ -152,6 +154,14 @@ RTC_DATA_ATTR static long g_bootAwakeS    = 120;
 RTC_DATA_ATTR static long g_rotation      = 0;
 RTC_DATA_ATTR static long g_fullRefreshS  = 3600;
 
+#if MARTEN_PANEL == 75
+// Weather, shown on the 7.5" face only (docs/wx-job-spec.md).
+RTC_DATA_ATTR static long g_wxLeadS    = 1800;    // show the hour containing now + this
+RTC_DATA_ATTR static long g_wxMaxAgeS  = 43200;   // oldest forecast worth showing
+RTC_DATA_ATTR static long g_wxFeels    = 1;       // 1 = "feels like", 0 = actual
+RTC_DATA_ATTR static long g_tempUnit   = 0;       // 0 = Fahrenheit, 1 = Celsius
+#endif
+
 struct Tunable { const char* key; long* value; long def; long lo; long hi; };
 static const Tunable TUNABLES[] = {
     { "redraw_period_s",  &g_redrawPeriodS, 90,        30,   3600 },
@@ -163,6 +173,12 @@ static const Tunable TUNABLES[] = {
     { "boot_awake_s",     &g_bootAwakeS,    120,       30,   3600 },
     { "display_rotation", &g_rotation,      0,         0,    1 },
     { "full_refresh_s",   &g_fullRefreshS,  3600,      300,  86400 },
+#if MARTEN_PANEL == 75
+    { "wx_lead_s",        &g_wxLeadS,       1800,      0,    21600 },
+    { "wx_max_age_s",     &g_wxMaxAgeS,     43200,     3600, 172800 },
+    { "wx_feels_like",    &g_wxFeels,       1,         0,    1 },
+    { "temp_unit",        &g_tempUnit,      0,         0,    1 },
+#endif
 };
 
 RTC_DATA_ATTR static int64_t  g_lastSync     = 0;
@@ -172,6 +188,16 @@ RTC_DATA_ATTR static int      g_lastShownMin = -1;   // -2 = dashes on screen
 // The date on the glass (7.5" face only), packed month*1000 + day*10 +
 // weekday (0 = Sunday); -1 = none or dashes.
 RTC_DATA_ATTR static int      g_lastShownDate = -1;
+// The weather on the glass (7.5" only): (temperature + 200) * 16 + WxIcon,
+// or WX_BLANK for dashes and no picture.
+static const int WX_BLANK = -1;
+RTC_DATA_ATTR static int      g_lastShownWx  = WX_BLANK;
+#if MARTEN_PANEL == 75
+// The forecast as last read from Stra2us, kept through sleep so that a
+// failed sync does not blank it; its age and coverage do, in time.
+RTC_DATA_ATTR static char     g_wx[512]      = "";
+RTC_DATA_ATTR static int      g_wxStatus     = WX_NONE;   // of the last look-up
+#endif
 RTC_DATA_ATTR static bool     g_baseValid    = false;
 RTC_DATA_ATTR static long     g_lastFullBucket = -1;  // see show()
 RTC_DATA_ATTR static uint32_t g_updates      = 0;
@@ -552,12 +578,21 @@ static void drawText(const Font75& f, int x, int baseline, const char* s) {
     }
 }
 
-// The band under the time: day over date on the left, temperature on the
-// right. `date` is packed as g_lastShownDate; negative draws dashes.
-// The temperature has no source yet and is always dashes (0x7F is the
-// font's degree sign); a forecast icon will sit between the two.
+static void drawIcon(int id, int x, int y) {
+    if (id <= 0 || id >= (int)(sizeof(ICON75) / sizeof(ICON75[0]))) return;
+    const uint8_t* row = ICON75[id];
+    for (int iy = 0; iy < ICON75_SIZE; iy++, row += ICON75_ROW_BYTES)
+        for (int ix = 0; ix < ICON75_SIZE; ix++)
+            if (row[ix / 8] & (0x80 >> (ix & 7))) px(x + ix, y + iy);
+}
+
+// The band under the time: day over date on the left, then the forecast
+// picture, and the temperature on the right. `date` is packed as
+// g_lastShownDate (negative draws dashes) and `wx` as g_lastShownWx
+// (WX_BLANK draws "--" and no picture). 0x7F is the font's degree sign.
 static const int BAND_RULE_Y = 312, BAND_LEFT = 40, BAND_RIGHT = 760;
-static void drawBand(int date) {
+static const int ICON_X = 300, ICON_Y = 346;
+static void drawBand(int date, int wx) {
     for (int y = BAND_RULE_Y; y < BAND_RULE_Y + 2; y++)
         for (int x = BAND_LEFT; x < BAND_RIGHT; x++) px(x, y);
 
@@ -570,28 +605,47 @@ static void drawBand(int date) {
     drawText(FONT_SMALL, BAND_LEFT, 384, day);
     drawText(FONT_SMALL, BAND_LEFT, 456, md);
 
-    const char* temp = "--\x7f" "F";
+    char temp[8] = "--\x7f";
+    if (wx != WX_BLANK) {
+        snprintf(temp, sizeof(temp), "%d\x7f", wx / 16 - 200);
+        drawIcon(wx % 16, ICON_X, ICON_Y);
+    }
     drawText(FONT_LARGE, BAND_RIGHT - textWidth(FONT_LARGE, temp), 456, temp);
 }
+
+// What the band should say about the weather when the display reads
+// `shown` (UTC), packed as g_lastShownWx. Anything short of a forecast we
+// are sure is for that hour gives WX_BLANK.
+static int wxFor(time_t shown) {
+    int temp = 0, rain = 0;
+    WxIcon icon = WXI_NONE;
+    WxStatus st = wxLookup(g_wx, (int64_t)time(nullptr), (int64_t)shown,
+                           g_wxLeadS, g_wxMaxAgeS, g_wxFeels != 0, g_tempUnit != 0,
+                           &temp, &icon, &rain);
+    g_wxStatus = st;
+    if (st != WX_OK || temp < -199 || temp > 999) return WX_BLANK;
+    return (temp + 200) * 16 + (int)icon;
+}
 #endif
 
-// Everything on the glass, from the two values that are remembered across
-// sleep: `key` as g_lastShownMin (negative = dashes), `date` as
-// g_lastShownDate. The 2.9" face shows the time only.
-static void drawFace(int key, int date) {
+// Everything on the glass, from the three values that are remembered
+// across sleep: `key` as g_lastShownMin (negative = dashes), `date` as
+// g_lastShownDate, `wx` as g_lastShownWx. The 2.9" face shows the time
+// only.
+static void drawFace(int key, int date, int wx) {
     drawTime(key < 0 ? -1 : key / 60, key < 0 ? 0 : key % 60);
 #if MARTEN_PANEL == 75
-    drawBand(date);
+    drawBand(date, wx);
 #else
-    (void)date;
+    (void)date; (void)wx;
 #endif
 }
 
-// `date` (packed as g_lastShownDate) is what the 7.5" face prints under
-// the time; -1 with dashes.
-static void show(int hh, int mm, long bucket = -1, int date = -1) {
+// `date` and `wx` (packed as g_lastShownDate and g_lastShownWx) are what
+// the 7.5" face prints under the time; -1 and WX_BLANK with dashes.
+static void show(int hh, int mm, long bucket = -1, int date = -1, int wx = WX_BLANK) {
     int key = (hh < 0) ? -2 : hh * 60 + mm;
-    if (key == g_lastShownMin && date == g_lastShownDate) return;
+    if (key == g_lastShownMin && date == g_lastShownDate && wx == g_lastShownWx) return;
     // Full refresh (the flashing kind) for the first image, for dashes,
     // when leaving dashes or the boot readout, and whenever the shown
     // time has crossed into a new full_refresh_s bucket since the last
@@ -608,15 +662,16 @@ static void show(int hh, int mm, long bucket = -1, int date = -1) {
     // is redrawn from the time and date last shown (never dashes: those
     // always take the full path above).
     if (!full) {
-        drawFace(g_lastShownMin, g_lastShownDate);
+        drawFace(g_lastShownMin, g_lastShownDate, g_lastShownWx);
         panelPartialOld();
     }
 #endif
-    drawFace(key, date);
+    drawFace(key, date, wx);
     g_lastRefreshMs = full ? panelFull() : panelPartial();
     g_baseValid = true;
     g_lastShownMin = key;
     g_lastShownDate = date;
+    g_lastShownWx = wx;
     g_updates++;
     Serial.printf("shown %02d:%02d %s refresh %ld ms\n", hh, mm,
                   full ? "full" : "partial", g_lastRefreshMs);
@@ -747,16 +802,43 @@ static void s2Sync() {
     strlcpy(readErr, g_s2.lastError(), sizeof(readErr));
     if (ok) rememberRate();
 
+#if MARTEN_PANEL == 75
+    // The forecast. Found: keep it. Definitely not there: drop what we
+    // held. No trustworthy answer: keep what we held; its own age decides
+    // how long it stays on the glass. Read into a spare buffer so a failed
+    // read cannot damage the held copy.
+    char wxAge[16] = "-";
+    if (ok) {
+        static char fresh[sizeof(g_wx)];
+        r = g_s2.getOwnText("wx", fresh, sizeof(fresh));
+        if (r == Stra2us::FOUND)        memcpy(g_wx, fresh, sizeof(g_wx));
+        else if (r == Stra2us::NOT_SET) g_wx[0] = '\0';
+        else Serial.printf("wx: read failed: %s\n", g_s2.lastError());
+    }
+    wxFor(time(nullptr));               // for the status line: sets g_wxStatus
+    {
+        const char* c = strchr(g_wx, ',');
+        if (c) snprintf(wxAge, sizeof(wxAge), "%ld", (long)(time(nullptr) - atoll(c + 1)));
+    }
+#endif
+
     // sync_ms is how long the radio was up for the PREVIOUS sync (this
     // one is not over yet): the number that turns sync_interval_s into
     // a battery cost. wakes counts deep-sleep wakes since the last reset.
-    char hb[560];
+    char wxField[48] = "";
+#if MARTEN_PANEL == 75
+    // wx: ok / none / bad / old / nohour, as the face would treat the
+    // forecast right now; wx_age: seconds since the job collected it.
+    snprintf(wxField, sizeof(wxField), " wx=%s wx_age=%s",
+             wxStatusName((WxStatus)g_wxStatus), wxAge);
+#endif
+    char hb[640];
     snprintf(hb, sizeof(hb),
         "up=%lu wall=%lu fw=marten rssi=%d "
         "tz=%.2f dst=%ld drift_s=%ld updates=%lu refresh_ms=%ld cfg=%s "
         "sync_s=%ld redraw_s=%ld offset_s=%ld advance_s=%ld rot=%ld awake_s=%ld full_s=%ld "
         "wakes=%lu sync_ms=%ld chip=%s drift_ms=%ld raw_ppm=%.0f rate_ppm=%.0f rate_src=%s "
-        "time_src=%s rtt_ms=%ld",
+        "time_src=%s rtt_ms=%ld%s",
         (unsigned long)(millis() / 1000), (unsigned long)time(nullptr),
         (int)WiFi.RSSI(),
         localOffset(time(nullptr)) / 3600.0f, g_dstRule,
@@ -765,13 +847,13 @@ static void s2Sync() {
         g_rotation, g_bootAwakeS, g_fullRefreshS, (unsigned long)g_wakes, g_lastSyncMs,
         ESP.getChipModel(), g_lastDriftMs, g_rawPpm, g_rateValid ? g_ratePpm : 0.0f,
         !g_rateValid ? "none" : g_rateFromHint ? "stored" : "measured",
-        g_timeSrc, g_timeRttMs);
+        g_timeSrc, g_timeRttMs, wxField);
     int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb, HEARTBEAT_TTL_S);
 
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
     else if (st != 200) snprintf(g_s2Status, sizeof(g_s2Status), "pub:%s", g_s2.lastError());
     else                strlcpy(g_s2Status, "ok", sizeof(g_s2Status));
-    Serial.printf("stra2us: %s tz=%.2f dst=%ld\n", g_s2Status, g_tzStdHours, g_dstRule);
+    Serial.printf("stra2us: %s tz=%.2f dst=%ld%s\n", g_s2Status, g_tzStdHours, g_dstRule, wxField);
 }
 
 // --------------------------------------------------- rate compensation --
@@ -1134,8 +1216,12 @@ void setup() {
                 time_t local = shown + localOffset(shown);
                 struct tm t;
                 gmtime_r(&local, &t);
+                int wx = WX_BLANK;
+#if MARTEN_PANEL == 75
+                wx = wxFor(shown);
+#endif
                 show(t.tm_hour, t.tm_min, (long)(local / g_fullRefreshS),
-                     (t.tm_mon + 1) * 1000 + t.tm_mday * 10 + t.tm_wday);
+                     (t.tm_mon + 1) * 1000 + t.tm_mday * 10 + t.tm_wday, wx);
             } else {
                 show(-1, 0);
             }

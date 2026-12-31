@@ -220,6 +220,50 @@ vars:
       also be on that job's own list. There is no app-wide value on
       purpose: every clock can read and write the app-wide settings.
 
+  temp_unit:
+    label: "Temperature unit"
+    type: int
+    default: 0
+    scope: [app, device]
+    enum:
+      - {value: 0, label: "Fahrenheit"}
+      - {value: 1, label: "Celsius"}
+    help: |
+      The unit a clock with a weather display shows the temperature in.
+      The forecast itself is always stored in Celsius; the clock converts.
+
+  wx_feels_like:
+    type: int
+    default: 1
+    scope: [app, device]
+    range: [0, 1]
+    help: |
+      1 = show the "feels like" temperature, 0 = the actual air
+      temperature.
+
+  wx_lead_s:
+    type: int
+    default: 1800
+    scope: [app, device]
+    range: [0, 21600]
+    help: |
+      How far ahead of the displayed time the weather looks, in seconds.
+      The clock shows the forecast for the hour containing (time + this):
+      0 = the hour in progress, 1800 = the nearest hour, 3600 = the next
+      hour.
+
+  wx_max_age_s:
+    type: int
+    default: 43200
+    scope: [app, device]
+    range: [3600, 172800]
+    help: |
+      The oldest forecast a clock will show, in seconds since the weather
+      job collected it. Older than this and the weather is blanked to
+      "--". It must be longer than sync_interval_s plus the job's hourly
+      period, or a healthy clock would blank itself; raise it if
+      sync_interval_s is set above about 11 hours.
+
   # ---- Written by the clocks themselves -------------------------------
 
   learned_rate_ppm:

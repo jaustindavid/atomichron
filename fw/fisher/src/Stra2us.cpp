@@ -24,7 +24,7 @@ static inline long s2Now() { return (long)time(nullptr); }
 // (a few hundred bytes of headers plus a msgpack scalar or a short status
 // map); 1 KB is ample. The request buffer bounds the publish body at
 // roughly 700 bytes, which is several times a clock's status line.
-static uint8_t s_resp[1024];
+static uint8_t s_resp[1536];
 static char    s_req[1024];
 
 // Server-enforced, and enforced back: a reply whose timestamp is further
@@ -218,7 +218,9 @@ static uint32_t be32(const uint8_t* p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
-Stra2us::Result Stra2us::fetch_(const char* fullKey, double& out) {
+// GETs a key and hands back the verified reply body, which stays valid
+// until the next request. FOUND means "there is a value", of any type.
+Stra2us::Result Stra2us::fetchRaw_(const char* fullKey, const uint8_t*& b, size_t& n) {
     if (!secretOk_) { setErr_("secret not set"); return FAILED; }
 
     char uri[160];
@@ -241,14 +243,20 @@ Stra2us::Result Stra2us::fetch_(const char* fullKey, double& out) {
         uri, host_, port_, clientId_, ts, sig);
     if (reqLen >= (int)sizeof(s_req)) { setErr_("request too long"); return FAILED; }
 
-    const uint8_t* b;
-    size_t n;
     if (roundTrip_(uri, reqLen, b, n) != 200) return FAILED;
     if (n < 1) { setErr_("empty value"); return FAILED; }
 
     // An unset key is a 200 carrying the msgpack map {"status":"not_found"},
     // not a 404. Any map is treated as "no value here".
     if ((b[0] & 0xF0) == 0x80) return NOT_SET;
+    return FOUND;
+}
+
+Stra2us::Result Stra2us::fetch_(const char* fullKey, double& out) {
+    const uint8_t* b;
+    size_t n;
+    Result r = fetchRaw_(fullKey, b, n);
+    if (r != FOUND) return r;
 
     // msgpack scalars. Strings are deliberately not accepted: a number
     // written with `stra2us put` is stored as text, and guessing at it
@@ -301,6 +309,32 @@ Stra2us::Result Stra2us::getOwnNumber(const char* key, double& out) {
         return FAILED;
     }
     return fetch_(full, out);
+}
+
+Stra2us::Result Stra2us::getOwnText(const char* key, char* out, size_t outSize) {
+    char full[128];
+    if (snprintf(full, sizeof(full), "%s/%s/%s", app_, device_, key) >= (int)sizeof(full)) {
+        setErr_("key too long");
+        return FAILED;
+    }
+    const uint8_t* b;
+    size_t n;
+    Result r = fetchRaw_(full, b, n);
+    if (r != FOUND) return r;
+
+    // msgpack strings: fixstr (up to 31 bytes), str8 (up to 255) and
+    // str16. A value near 255 bytes can arrive as either of the last two.
+    size_t start, len;
+    uint8_t t = b[0];
+    if ((t & 0xE0) == 0xA0)      { start = 1; len = t & 0x1F; }
+    else if (t == 0xD9 && n >= 2) { start = 2; len = b[1]; }
+    else if (t == 0xDA && n >= 3) { start = 3; len = ((size_t)b[1] << 8) | b[2]; }
+    else { setErr_("value is not text"); return FAILED; }
+    if (n != start + len) { setErr_("text is cut short"); return FAILED; }
+    if (len + 1 > outSize) { setErr_("text too long"); return FAILED; }
+    memcpy(out, b + start, len);
+    out[len] = '\0';
+    return FOUND;
 }
 
 int Stra2us::setOwnNumber(const char* key, double value) {

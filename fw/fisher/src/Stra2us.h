@@ -62,6 +62,13 @@ public:
     // not another board's.
     Result getOwnNumber(const char* key, double& out);
 
+    // Reads text from <app>/<device>/<key> only (no app-wide fall-back),
+    // for values another program writes for this one device, such as a
+    // weather forecast. `out` gets at most outSize - 1 characters and a
+    // terminating zero; a value that does not fit is FAILED, never cut
+    // short. Only a msgpack string is accepted.
+    Result getOwnText(const char* key, char* out, size_t outSize);
+
     // Writes a number to <app>/<device>/<key>. Returns the HTTP status
     // (200 on success), or -1 if there was no trustworthy reply. Stored as
     // a msgpack float64, which getNumber/getOwnNumber read back exactly.
@@ -100,6 +107,7 @@ public:
 
 private:
     Result fetch_(const char* fullKey, double& out);
+    Result fetchRaw_(const char* fullKey, const uint8_t*& b, size_t& n);
     int roundTrip_(const char* uri, int reqLen,
                    const uint8_t*& body, size_t& bodyLen, bool checkFreshness = true);
     void sign_(const char* uri, const uint8_t* body, size_t bodyLen,

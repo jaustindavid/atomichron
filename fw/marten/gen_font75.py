@@ -21,7 +21,7 @@ DEGREE = "\x7f"
 FONTS = [
     # name, pixel size, characters
     ("FONT_SMALL", 77, "0123456789-ADEFHIMNORSTUW"),      # cap height about 56 px
-    ("FONT_LARGE", 150, "0123456789-F" + DEGREE),         # cap height about 110 px
+    ("FONT_LARGE", 130, "0123456789-" + DEGREE),          # cap height about 95 px
 ]
 
 
