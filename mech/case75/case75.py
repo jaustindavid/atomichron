@@ -48,6 +48,11 @@ USB_SOCKET_W, USB_SOCKET_H = 9.0, 3.2
 
 # ---- chosen --------------------------------------------------------------
 POCKET_CLR = 0.3              # each side of the glass
+# Extra room left and right in the bezel's pocket only. The first print
+# fitted top to bottom but gripped the glass side to side. Widening the
+# pocket here, not POCKET_CLR, leaves the outside size and the other two
+# parts exactly as printed.
+POCKET_EXTRA_X = 0.2          # each side, on top of POCKET_CLR
 BORDER = 7.0                  # frame round the glass; room for corner screws
 CORNER_R = 3.0
 FACE_T = 1.6                  # bezel in front of the glass
@@ -150,7 +155,8 @@ def make_bezel():
     t = FACE_T + POCKET_D
     m = box(0, 0, -t, W, H, 0)
     # Pocket for the glass.
-    m -= box(BORDER, BORDER, -POCKET_D, W - BORDER, H - BORDER, 1)
+    m -= box(BORDER - POCKET_EXTRA_X, BORDER, -POCKET_D,
+             W - BORDER + POCKET_EXTRA_X, H - BORDER, 1)
     # Room for the ribbon to turn back round the bottom edge of the glass.
     m -= box(RIBBON_X - 10, WALL, -POCKET_D, RIBBON_X + 10, BORDER + 1, 1)
     # Window, with a bevel opening towards the viewer.
