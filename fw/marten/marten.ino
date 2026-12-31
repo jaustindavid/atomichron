@@ -89,6 +89,9 @@
 #ifndef MARTEN_PANEL
 #define MARTEN_PANEL 29
 #endif
+#if MARTEN_PANEL == 75
+#include "font75.h"     // letters and digits for the band under the time
+#endif
 
 // ---------------------------------------------------------------- pins --
 
@@ -166,6 +169,9 @@ RTC_DATA_ATTR static int64_t  g_lastSync     = 0;
 RTC_DATA_ATTR static int64_t  g_lastSyncTry  = 0;
 RTC_DATA_ATTR static int64_t  g_lastSlot     = 0;
 RTC_DATA_ATTR static int      g_lastShownMin = -1;   // -2 = dashes on screen
+// The date on the glass (7.5" face only), packed month*1000 + day*10 +
+// weekday (0 = Sunday); -1 = none or dashes.
+RTC_DATA_ATTR static int      g_lastShownDate = -1;
 RTC_DATA_ATTR static bool     g_baseValid    = false;
 RTC_DATA_ATTR static long     g_lastFullBucket = -1;  // see show()
 RTC_DATA_ATTR static uint32_t g_updates      = 0;
@@ -436,6 +442,7 @@ static long panelPartial() {
 #if MARTEN_PANEL == 29
 static const int LW = 296, LH = 128;
 static const int DIGIT_W = 65, DIGIT_H = 128, DIGIT_T = 16, SEG_GAP = 2;
+static const int DIGIT_Y = 0;
 static const int DIGIT_X[4] = { 0, 71, 160, 231 };
 static const int COLON_X = 148, COLON_DY = 26, COLON_HALF = 6;
 
@@ -447,12 +454,15 @@ static inline void px(int lx, int ly) {
     fb[y * ROW_BYTES + x / 8] &= ~(0x80 >> (x & 7));
 }
 #else
-// 7.5": the same face scaled up, 16 px (3 mm) clear at each side. The
-// panel is landscape as it comes; display_rotation 1 turns it over.
+// 7.5": the time across the top, and under a rule a band with the day
+// and date on the left and the forecast temperature on the right (see
+// drawBand). 40 px (8 mm) clear at each side. The panel is landscape as
+// it comes; display_rotation 1 turns it over.
 static const int LW = 800, LH = 480;
-static const int DIGIT_W = 162, DIGIT_H = 360, DIGIT_T = 44, SEG_GAP = 5;
-static const int DIGIT_X[4] = { 16, 194, 444, 622 };
-static const int COLON_X = 400, COLON_DY = 72, COLON_HALF = 16;
+static const int DIGIT_W = 150, DIGIT_H = 270, DIGIT_T = 36, SEG_GAP = 4;
+static const int DIGIT_Y = 16;
+static const int DIGIT_X[4] = { 40, 206, 444, 610 };
+static const int COLON_X = 400, COLON_DY = 56, COLON_HALF = 13;
 
 static inline void px(int lx, int ly) {
     if (lx < 0 || lx >= LW || ly < 0 || ly >= LH) return;
@@ -471,8 +481,6 @@ static void vseg(int xc, int y0, int y1, int half) {
     for (int dx = -half; dx <= half; dx++)
         for (int y = y0 + abs(dx); y <= y1 - abs(dx); y++) px(xc + dx, y);
 }
-
-static const int DIGIT_Y = (LH - DIGIT_H) / 2;
 
 static const uint8_t SEG[10] = {
     0b1111110, 0b0110000, 0b1101101, 0b1111001, 0b0110011,
@@ -496,7 +504,7 @@ static void drawGlyph(int slot, uint8_t s) {
 
 static void drawColon() {
     for (int k = -1; k <= 1; k += 2) {
-        int cy = LH / 2 + k * COLON_DY;
+        int cy = DIGIT_Y + DIGIT_H / 2 + k * COLON_DY;
         for (int dy = -COLON_HALF; dy <= COLON_HALF; dy++)
             for (int dx = -COLON_HALF; dx <= COLON_HALF; dx++) px(COLON_X + dx, cy + dy);
     }
@@ -516,9 +524,74 @@ static void drawTime(int hh, int mm) {
     drawColon();
 }
 
-static void show(int hh, int mm, long bucket = -1) {
+#if MARTEN_PANEL == 75
+static const Glyph75* findGlyph(const Font75& f, char c) {
+    for (int i = 0; i < f.count; i++) if (f.glyphs[i].c == c) return &f.glyphs[i];
+    return nullptr;
+}
+
+static int textWidth(const Font75& f, const char* s) {
+    int w = 0;
+    for (; *s; s++) { const Glyph75* g = findGlyph(f, *s); if (g) w += g->adv; }
+    return w;
+}
+
+// Left edge at x, letters standing on `baseline`. Characters the font
+// does not have are skipped.
+static void drawText(const Font75& f, int x, int baseline, const char* s) {
+    for (; *s; s++) {
+        const Glyph75* g = findGlyph(f, *s);
+        if (!g) continue;
+        const uint8_t* row = f.bits + g->at;
+        const int rowBytes = (g->w + 7) / 8;
+        for (int y = 0; y < g->h; y++, row += rowBytes)
+            for (int gx = 0; gx < g->w; gx++)
+                if (row[gx / 8] & (0x80 >> (gx & 7)))
+                    px(x + g->xoff + gx, baseline + g->yoff + y);
+        x += g->adv;
+    }
+}
+
+// The band under the time: day over date on the left, temperature on the
+// right. `date` is packed as g_lastShownDate; negative draws dashes.
+// The temperature has no source yet and is always dashes (0x7F is the
+// font's degree sign); a forecast icon will sit between the two.
+static const int BAND_RULE_Y = 312, BAND_LEFT = 40, BAND_RIGHT = 760;
+static void drawBand(int date) {
+    for (int y = BAND_RULE_Y; y < BAND_RULE_Y + 2; y++)
+        for (int x = BAND_LEFT; x < BAND_RIGHT; x++) px(x, y);
+
+    static const char* const DOW[7] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
+    char day[4] = "---", md[8] = "-----";
+    if (date >= 0) {
+        strcpy(day, DOW[date % 10 % 7]);
+        snprintf(md, sizeof(md), "%02d-%02d", date / 1000, (date / 10) % 100);
+    }
+    drawText(FONT_SMALL, BAND_LEFT, 384, day);
+    drawText(FONT_SMALL, BAND_LEFT, 456, md);
+
+    const char* temp = "--\x7f" "F";
+    drawText(FONT_LARGE, BAND_RIGHT - textWidth(FONT_LARGE, temp), 456, temp);
+}
+#endif
+
+// Everything on the glass, from the two values that are remembered across
+// sleep: `key` as g_lastShownMin (negative = dashes), `date` as
+// g_lastShownDate. The 2.9" face shows the time only.
+static void drawFace(int key, int date) {
+    drawTime(key < 0 ? -1 : key / 60, key < 0 ? 0 : key % 60);
+#if MARTEN_PANEL == 75
+    drawBand(date);
+#else
+    (void)date;
+#endif
+}
+
+// `date` (packed as g_lastShownDate) is what the 7.5" face prints under
+// the time; -1 with dashes.
+static void show(int hh, int mm, long bucket = -1, int date = -1) {
     int key = (hh < 0) ? -2 : hh * 60 + mm;
-    if (key == g_lastShownMin) return;
+    if (key == g_lastShownMin && date == g_lastShownDate) return;
     // Full refresh (the flashing kind) for the first image, for dashes,
     // when leaving dashes or the boot readout, and whenever the shown
     // time has crossed into a new full_refresh_s bucket since the last
@@ -532,17 +605,18 @@ static void show(int hh, int mm, long bucket = -1) {
     if (full && hh >= 0) g_lastFullBucket = bucket;
 #if MARTEN_PANEL == 75
     // A quick refresh on this panel needs the image it is replacing; it
-    // is redrawn from the time last shown (never dashes: those always
-    // take the full path above).
+    // is redrawn from the time and date last shown (never dashes: those
+    // always take the full path above).
     if (!full) {
-        drawTime(g_lastShownMin / 60, g_lastShownMin % 60);
+        drawFace(g_lastShownMin, g_lastShownDate);
         panelPartialOld();
     }
 #endif
-    drawTime(hh, mm);
+    drawFace(key, date);
     g_lastRefreshMs = full ? panelFull() : panelPartial();
     g_baseValid = true;
     g_lastShownMin = key;
+    g_lastShownDate = date;
     g_updates++;
     Serial.printf("shown %02d:%02d %s refresh %ld ms\n", hh, mm,
                   full ? "full" : "partial", g_lastRefreshMs);
@@ -1060,7 +1134,8 @@ void setup() {
                 time_t local = shown + localOffset(shown);
                 struct tm t;
                 gmtime_r(&local, &t);
-                show(t.tm_hour, t.tm_min, (long)(local / g_fullRefreshS));
+                show(t.tm_hour, t.tm_min, (long)(local / g_fullRefreshS),
+                     (t.tm_mon + 1) * 1000 + t.tm_mday * 10 + t.tm_wday);
             } else {
                 show(-1, 0);
             }

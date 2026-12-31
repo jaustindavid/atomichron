@@ -66,7 +66,7 @@ marten: check
 	@! grep -q PASTE_WIFI devices/$(DEVICE).h || { echo "devices/$(DEVICE).h still has the placeholder Wi-Fi settings"; exit 1; }
 	@rm -rf $(MARTEN_DIR)
 	@mkdir -p $(MARTEN_DIR)
-	cp fw/marten/marten.ino $(MARTEN_DIR)/
+	cp fw/marten/marten.ino fw/marten/*.h $(MARTEN_DIR)/
 	cd fw/fisher/src && cp $(SHARED_SRC) $(CURDIR)/$(MARTEN_DIR)/
 	cp devices/$(DEVICE).h $(MARTEN_DIR)/creds.h
 	$(ARDUINO_CLI) compile --fqbn $(MARTEN_FQBN) $(MARTEN_DIAG) --build-path $(MARTEN_OUT) $(MARTEN_DIR)
