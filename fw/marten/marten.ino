@@ -19,8 +19,11 @@
 //   module GND  -> GND          module DC   -> D4
 //   module DIN  -> D10 (MOSI)   module RST  -> D5
 //   module CLK  -> D8  (SCK)    module BUSY -> D9
-// Left free on purpose:
-//   D0, D1 — the 32.768 kHz watch crystal (not fitted yet, see below)
+// 7.5" panel on the driver HAT (MARTEN_PANEL 75) only:
+//   HAT PWR     -> D0   (switches the panel's supply; held high for now)
+// Left free:
+//   D0, D1 — once kept for a 32.768 kHz watch crystal, since dropped
+//            (see below); D0 is now the HAT's PWR on a 7.5" clock
 //   D2     — battery voltage divider (not fitted yet, see below)
 //
 // --- How an ESP32 clock differs from the Photon one ---------------------
@@ -76,6 +79,17 @@
 #include "creds.h"
 #include "Stra2us.h"
 
+// Which panel is fitted. The device header (creds.h) may say
+// `#define MARTEN_PANEL 75`; without it the 2.9" module is assumed.
+//   29  Waveshare 2.9" module, 296x128 (SSD1680), as on monte_marten
+//   75  Waveshare 7.5" V2 panel, 800x480 (GD7965/UC8179), on the e-Paper
+//       Driver HAT. Same eight wires, same pins. HAT switches: Display
+//       Config B, Interface Config 0. A HAT with a PWR pin needs it tied
+//       to 3V3.
+#ifndef MARTEN_PANEL
+#define MARTEN_PANEL 29
+#endif
+
 // ---------------------------------------------------------------- pins --
 
 // One pin map per supported board. Two rules shaped these:
@@ -89,6 +103,7 @@
 // Seeed XIAO ESP32-C6, as wired on monte_marten.
 static const int PIN_CS = D3, PIN_DC = D4, PIN_RST = D5, PIN_BUSY = D9;
 static const int PIN_SCK = D8, PIN_MOSI = D10;
+#define MARTEN_PIN_PWR D0
 #elif defined(ARDUINO_XIAO_ESP32C3)
 // Seeed XIAO ESP32-C3: as the C6, but BUSY on D7.
 static const int PIN_CS = D3, PIN_DC = D4, PIN_RST = D5, PIN_BUSY = D7;
@@ -101,6 +116,17 @@ static const int PIN_CS = 7, PIN_DC = 5, PIN_RST = 10, PIN_BUSY = 3;
 static const int PIN_SCK = 4, PIN_MOSI = 6;
 #else
 #error "marten: no pin map for this board; add one above"
+#endif
+
+// The driver HAT's PWR pin switches the panel's supply. It is driven high
+// and held high through deep sleep, which is the same as wiring it to
+// 3V3. (Cutting it during sleep might save a little current, but CS and
+// RST are held high then and would feed an unpowered panel through its
+// input protection; not tried.) -1 = not wired.
+#if MARTEN_PANEL == 75 && defined(MARTEN_PIN_PWR)
+static const int PIN_PWR = MARTEN_PIN_PWR;
+#else
+static const int PIN_PWR = -1;
 #endif
 
 // --------------------------------------------- state that survives sleep --
@@ -170,11 +196,58 @@ RTC_DATA_ATTR static char     g_s2Status[64] = "off";
 static bool timeValid() { return time(nullptr) > 1700000000; }
 
 // --------------------------------------------------------------- panel --
-// COPY of fw/fisher/src/fisher.cpp's panel driver. Keep in step.
+// Two drivers behind the same three calls:
+//   panelFull()        show fb with a full (flashing) refresh
+//   panelPartialOld()  7.5" only: fb holds what is on the glass now
+//   panelPartial()     show fb with a quick refresh of what changed
+// Each leaves the panel in its deep sleep.
 
+#if MARTEN_PANEL == 29
 static const int PW = 128, PH = 296;
+static const int BUSY_WHEN = HIGH;          // BUSY pin level while working
+#elif MARTEN_PANEL == 75
+static const int PW = 800, PH = 480;
+static const int BUSY_WHEN = LOW;
+#else
+#error "marten: MARTEN_PANEL must be 29 or 75"
+#endif
 static const int ROW_BYTES = PW / 8;
 static uint8_t fb[ROW_BYTES * PH];          // bit set = white
+
+static void cmd(uint8_t c) {
+    digitalWrite(PIN_DC, LOW);
+    digitalWrite(PIN_CS, LOW);
+    SPI.transfer(c);
+    digitalWrite(PIN_CS, HIGH);
+}
+
+static void data(uint8_t d) {
+    digitalWrite(PIN_DC, HIGH);
+    digitalWrite(PIN_CS, LOW);
+    SPI.transfer(d);
+    digitalWrite(PIN_CS, HIGH);
+}
+
+// Returns ms waited, or -1 on timeout.
+static long waitIdle(unsigned long timeoutMs) {
+    unsigned long start = millis();
+    while (digitalRead(PIN_BUSY) == BUSY_WHEN) {
+        if (millis() - start > timeoutMs) return -1;
+        delay(2);
+    }
+    return (long)(millis() - start);
+}
+
+static void writeRam(uint8_t ramCmd) {
+    cmd(ramCmd);
+    digitalWrite(PIN_DC, HIGH);
+    digitalWrite(PIN_CS, LOW);
+    SPI.writeBytes(fb, sizeof(fb));
+    digitalWrite(PIN_CS, HIGH);
+}
+
+#if MARTEN_PANEL == 29
+// COPY of fw/fisher/src/fisher.cpp's panel driver. Keep in step.
 
 // Partial-refresh waveform from Waveshare's open-source driver
 // (epd2in9_V2.cpp, MIT-style licence, (c) Waveshare 2020), unmodified.
@@ -199,44 +272,12 @@ static const uint8_t LUT_PARTIAL[153] = {
     0x22,0x22,0x22,0x22,0x22,0x22,0x00,0x00,0x00,
 };
 
-static void cmd(uint8_t c) {
-    digitalWrite(PIN_DC, LOW);
-    digitalWrite(PIN_CS, LOW);
-    SPI.transfer(c);
-    digitalWrite(PIN_CS, HIGH);
-}
-
-static void data(uint8_t d) {
-    digitalWrite(PIN_DC, HIGH);
-    digitalWrite(PIN_CS, LOW);
-    SPI.transfer(d);
-    digitalWrite(PIN_CS, HIGH);
-}
-
-// BUSY is active HIGH. Returns ms waited, or -1 on timeout.
-static long waitIdle(unsigned long timeoutMs) {
-    unsigned long start = millis();
-    while (digitalRead(PIN_BUSY) == HIGH) {
-        if (millis() - start > timeoutMs) return -1;
-        delay(2);
-    }
-    return (long)(millis() - start);
-}
-
 static void setWindowFull() {
     cmd(0x44); data(0x00); data(ROW_BYTES - 1);
     cmd(0x45); data(0x00); data(0x00); data((PH - 1) & 0xFF); data((PH - 1) >> 8);
     cmd(0x4E); data(0x00);
     cmd(0x4F); data(0x00); data(0x00);
     waitIdle(1000);
-}
-
-static void writeRam(uint8_t ramCmd) {
-    cmd(ramCmd);
-    digitalWrite(PIN_DC, HIGH);
-    digitalWrite(PIN_CS, LOW);
-    SPI.writeBytes(fb, sizeof(fb));
-    digitalWrite(PIN_CS, HIGH);
 }
 
 // Deep sleep mode 1: the panel keeps its image RAM, which is what lets a
@@ -296,10 +337,107 @@ static long panelPartial() {
     return took;
 }
 
-// ------------------------------------------------------------- drawing --
-// COPY of fisher's drawing code. Keep in step.
+#else  // MARTEN_PANEL == 75
+// Waveshare 7.5" V2. The command sequences follow two published drivers
+// for this panel (GxEPD2's GxEPD2_750_T7 and Waveshare's epd7in5_V2);
+// the code is our own. NOT YET PROVEN ON HARDWARE.
+//
+// How it differs from the 2.9" panel:
+//  - BUSY is LOW while the panel works.
+//  - The controller holds two images, "old" (0x10) and "new" (0x13), and
+//    a quick refresh drives only the pixels that differ between them.
+//    Its deep sleep loses both, and we deep-sleep it between every update,
+//    so a quick refresh must send the old image again first. We do not
+//    keep a copy: the old image is simply redrawn from the time last
+//    shown (see show()).
+//  - A full refresh uses the waveform stored in the panel. A quick one
+//    uses the short table below, which leaves unchanged pixels alone.
 
+// Quick-refresh waveforms, registers 0x20..0x25 (VCOM, white>white,
+// black>white, white>black, black>black, border). Each is one phase
+// group of 6 bytes; the controller wants 42, the rest zero.
+static const uint8_t LUT75[6][6] = {
+    { 0x00, 0x1E, 0x05, 0x1E, 0x05, 0x01 },
+    { 0x00, 0x1E, 0x05, 0x1E, 0x05, 0x01 },
+    { 0x5A, 0x1E, 0x05, 0x1E, 0x05, 0x01 },
+    { 0x84, 0x1E, 0x05, 0x1E, 0x05, 0x01 },
+    { 0x00, 0x1E, 0x05, 0x1E, 0x05, 0x01 },
+    { 0x00, 0x1E, 0x05, 0x1E, 0x05, 0x01 },
+};
+
+// Wake from deep sleep (only a reset does that) and set what both kinds
+// of refresh share.
+static void panelStart() {
+    digitalWrite(PIN_RST, HIGH); delay(20);
+    digitalWrite(PIN_RST, LOW);  delay(4);
+    digitalWrite(PIN_RST, HIGH); delay(20);
+    cmd(0x01); data(0x07); data(0x07); data(0x3F); data(0x3F);   // drive voltages
+    cmd(0x00); data(0x1F);                  // black/white, waveform from the panel
+    cmd(0x61); data(0x03); data(0x20); data(0x01); data(0xE0);   // 800 x 480
+    cmd(0x15); data(0x00);
+    cmd(0x50); data(0x29); data(0x07);      // data polarity: 1 = white
+    cmd(0x60); data(0x22);
+}
+
+static void panelPowerOn() {
+    cmd(0x04);
+    delay(20);
+    waitIdle(1000);
+}
+
+// Power the drivers down, then deep sleep.
+static void panelSleep() {
+    cmd(0x02);
+    delay(5);
+    waitIdle(1000);
+    cmd(0x07); data(0xA5);
+}
+
+static long panelRefresh(unsigned long timeoutMs) {
+    cmd(0x12);
+    delay(100);                             // BUSY takes a moment to drop
+    long took = waitIdle(timeoutMs);
+    panelSleep();
+    return took < 0 ? took : took + 100;
+}
+
+static long panelFull() {
+    panelStart();
+    panelPowerOn();
+    writeRam(0x10);
+    writeRam(0x13);
+    return panelRefresh(15000);
+}
+
+// First half of a quick refresh: fb holds the image now on the glass.
+static void panelPartialOld() {
+    panelStart();
+    cmd(0x00); data(0x3F);                  // waveform from the tables below
+    cmd(0x82); data(0x26);                  // VCOM -2.0 V
+    cmd(0x50); data(0x39); data(0x07);      // as above, border left floating
+    for (int r = 0; r < 6; r++) {
+        cmd(0x20 + r);
+        for (int i = 0; i < 42; i++) data(i < 6 ? LUT75[r][i] : 0x00);
+    }
+    panelPowerOn();
+    writeRam(0x10);
+}
+
+// Second half: fb holds the new image.
+static long panelPartial() {
+    writeRam(0x13);
+    return panelRefresh(8000);
+}
+#endif  // MARTEN_PANEL
+
+// ------------------------------------------------------------- drawing --
+// The 2.9" geometry is a COPY of fisher's. Keep in step.
+
+#if MARTEN_PANEL == 29
 static const int LW = 296, LH = 128;
+static const int DIGIT_W = 65, DIGIT_H = 128, DIGIT_T = 16, SEG_GAP = 2;
+static const int DIGIT_X[4] = { 0, 71, 160, 231 };
+static const int COLON_X = 148, COLON_DY = 26, COLON_HALF = 6;
 
 static inline void px(int lx, int ly) {
     if (lx < 0 || lx >= LW || ly < 0 || ly >= LH) return;
@@ -308,6 +446,21 @@ static inline void px(int lx, int ly) {
     else                 { x = ly;          y = PH - 1 - lx; }
     fb[y * ROW_BYTES + x / 8] &= ~(0x80 >> (x & 7));
 }
+#else
+// 7.5": the same face scaled up, 16 px (3 mm) clear at each side. The
+// panel is landscape as it comes; display_rotation 1 turns it over.
+static const int LW = 800, LH = 480;
+static const int DIGIT_W = 162, DIGIT_H = 360, DIGIT_T = 44, SEG_GAP = 5;
+static const int DIGIT_X[4] = { 16, 194, 444, 622 };
+static const int COLON_X = 400, COLON_DY = 72, COLON_HALF = 16;
+
+static inline void px(int lx, int ly) {
+    if (lx < 0 || lx >= LW || ly < 0 || ly >= LH) return;
+    int x = lx, y = ly;
+    if (g_rotation != 0) { x = PW - 1 - lx; y = PH - 1 - ly; }
+    fb[y * ROW_BYTES + x / 8] &= ~(0x80 >> (x & 7));
+}
+#endif
 
 static void hseg(int x0, int x1, int yc, int half) {
     for (int dy = -half; dy <= half; dy++)
@@ -319,10 +472,7 @@ static void vseg(int xc, int y0, int y1, int half) {
         for (int y = y0 + abs(dx); y <= y1 - abs(dx); y++) px(xc + dx, y);
 }
 
-static const int DIGIT_W = 65, DIGIT_H = 128, DIGIT_T = 16;
 static const int DIGIT_Y = (LH - DIGIT_H) / 2;
-static const int DIGIT_X[4] = { 0, 71, 160, 231 };
-static const int COLON_X = 148;
 
 static const uint8_t SEG[10] = {
     0b1111110, 0b0110000, 0b1101101, 0b1111001, 0b0110011,
@@ -331,7 +481,7 @@ static const uint8_t SEG[10] = {
 static const uint8_t SEG_DASH = 0b0000001;
 
 static void drawGlyph(int slot, uint8_t s) {
-    const int half = DIGIT_T / 2, gap = 2;
+    const int half = DIGIT_T / 2, gap = SEG_GAP;
     const int xl = DIGIT_X[slot] + half, xr = DIGIT_X[slot] + DIGIT_W - 1 - half;
     const int yt = DIGIT_Y + half,       yb = DIGIT_Y + DIGIT_H - 1 - half;
     const int ym = (yt + yb) / 2;
@@ -346,9 +496,9 @@ static void drawGlyph(int slot, uint8_t s) {
 
 static void drawColon() {
     for (int k = -1; k <= 1; k += 2) {
-        int cy = LH / 2 + k * 26;
-        for (int dy = -6; dy <= 6; dy++)
-            for (int dx = -6; dx <= 6; dx++) px(COLON_X + dx, cy + dy);
+        int cy = LH / 2 + k * COLON_DY;
+        for (int dy = -COLON_HALF; dy <= COLON_HALF; dy++)
+            for (int dx = -COLON_HALF; dx <= COLON_HALF; dx++) px(COLON_X + dx, cy + dy);
     }
 }
 
@@ -369,7 +519,6 @@ static void drawTime(int hh, int mm) {
 static void show(int hh, int mm, long bucket = -1) {
     int key = (hh < 0) ? -2 : hh * 60 + mm;
     if (key == g_lastShownMin) return;
-    drawTime(hh, mm);
     // Full refresh (the flashing kind) for the first image, for dashes,
     // when leaving dashes or the boot readout, and whenever the shown
     // time has crossed into a new full_refresh_s bucket since the last
@@ -381,6 +530,16 @@ static void show(int hh, int mm, long bucket = -1) {
     bool full = !g_baseValid || hh < 0 || g_lastShownMin < 0 ||
                 bucket != g_lastFullBucket;
     if (full && hh >= 0) g_lastFullBucket = bucket;
+#if MARTEN_PANEL == 75
+    // A quick refresh on this panel needs the image it is replacing; it
+    // is redrawn from the time last shown (never dashes: those always
+    // take the full path above).
+    if (!full) {
+        drawTime(g_lastShownMin / 60, g_lastShownMin % 60);
+        panelPartialOld();
+    }
+#endif
+    drawTime(hh, mm);
     g_lastRefreshMs = full ? panelFull() : panelPartial();
     g_baseValid = true;
     g_lastShownMin = key;
@@ -767,6 +926,10 @@ static void sleepFor(long secs) {
     digitalWrite(PIN_RST, HIGH);
     gpio_hold_en((gpio_num_t)PIN_CS);
     gpio_hold_en((gpio_num_t)PIN_RST);
+    if (PIN_PWR >= 0) {
+        digitalWrite(PIN_PWR, HIGH);
+        gpio_hold_en((gpio_num_t)PIN_PWR);
+    }
     Serial.flush();
 #if !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
     // Chips such as the C3 only honour per-pin holds in deep sleep once
@@ -847,12 +1010,21 @@ void setup() {
 
     gpio_hold_dis((gpio_num_t)PIN_CS);
     gpio_hold_dis((gpio_num_t)PIN_RST);
+    if (PIN_PWR >= 0) {
+        gpio_hold_dis((gpio_num_t)PIN_PWR);
+        pinMode(PIN_PWR, OUTPUT);
+        digitalWrite(PIN_PWR, HIGH);
+        if (cold) delay(20);                // the panel's supply has only just come up
+    }
     pinMode(PIN_CS, OUTPUT);   digitalWrite(PIN_CS, HIGH);
     pinMode(PIN_DC, OUTPUT);   digitalWrite(PIN_DC, HIGH);
     pinMode(PIN_RST, OUTPUT);  digitalWrite(PIN_RST, HIGH);
-    pinMode(PIN_BUSY, INPUT_PULLDOWN);
+    // Pulled towards "idle", so a board with no panel fitted does not sit
+    // out every timeout.
+    pinMode(PIN_BUSY, BUSY_WHEN == HIGH ? INPUT_PULLDOWN : INPUT_PULLUP);
     SPI.begin(PIN_SCK, -1, PIN_MOSI, -1);
-    SPI.setFrequency(2000000);
+    // The 7.5" sends 48 kB per image, up to three per update.
+    SPI.setFrequency(MARTEN_PANEL == 75 ? 4000000 : 2000000);
 
     if (cold) {
         Serial.printf("atomichron marten: cold boot on %s\n", ESP.getChipModel());

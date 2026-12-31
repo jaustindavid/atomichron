@@ -33,3 +33,7 @@
 //   nologo_esp32c3_super_mini     ESP32-C3 "Super Mini"
 // Each has its own pin map in fw/marten/marten.ino.
 // #define MARTEN_BOARD XIAO_ESP32C3
+
+// ESP32 (marten) clocks only: which display is fitted. 29 (the default) is
+// the Waveshare 2.9" module; 75 is the 7.5" V2 panel on the driver HAT.
+// #define MARTEN_PANEL 75
