@@ -37,3 +37,7 @@
 // ESP32 (marten) clocks only: which display is fitted. 29 (the default) is
 // the Waveshare 2.9" module; 75 is the 7.5" V2 panel on the driver HAT.
 // #define MARTEN_PANEL 75
+
+// ESP32 (marten) clocks only: the battery divider is fitted on D2 (two 1M
+// resistors and 0.1 uF; see fw/marten/marten.ino), so report vbat.
+// #define MARTEN_VBAT 1

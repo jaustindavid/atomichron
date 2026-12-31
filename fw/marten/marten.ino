@@ -24,7 +24,7 @@
 // Left free:
 //   D0, D1 — once kept for a 32.768 kHz watch crystal, since dropped
 //            (see below); D0 is now the HAT's PWR on a 7.5" clock
-//   D2     — battery voltage divider (not fitted yet, see below)
+//   D2     — battery voltage divider, where fitted (MARTEN_VBAT, see below)
 //
 // --- How an ESP32 clock differs from the Photon one ---------------------
 // Deep sleep. Between redraws the chip is in deep sleep at microamps
@@ -62,7 +62,9 @@
 // works. Failing that, hold the BOOT button while plugging in.
 //
 // --- Not done yet --------------------------------------------------------
-// Battery sensing. The XIAO has no battery-voltage input, so there is no
+// Battery sensing is reporting only so far (see "battery" further down);
+// there is no low-battery shutdown yet. Background:
+// The XIAO has no battery-voltage input, so there is no
 // "bAtt" shutdown and no boot readout here until the divider is fitted on
 // D2 (two 1M resistors, battery+ to GND, midpoint to D2, 0.1 uF from D2
 // to GND; reading x2 = volts). Until then the status line omits vbat.
@@ -109,6 +111,7 @@
 static const int PIN_CS = D3, PIN_DC = D4, PIN_RST = D5, PIN_BUSY = D9;
 static const int PIN_SCK = D8, PIN_MOSI = D10;
 #define MARTEN_PIN_PWR D0
+#define MARTEN_PIN_VBAT D2
 #elif defined(ARDUINO_XIAO_ESP32C3)
 // Seeed XIAO ESP32-C3: as the C6, but BUSY on D7.
 static const int PIN_CS = D3, PIN_DC = D4, PIN_RST = D5, PIN_BUSY = D7;
@@ -771,6 +774,35 @@ static void show(int hh, int mm, long bucket = -1, int date = -1, int wx = WX_BL
                   full ? "full" : "partial", g_lastRefreshMs);
 }
 
+// ------------------------------------------------------------- battery --
+// A board with the divider fitted says so in its device header with
+// `#define MARTEN_VBAT 1`: two 1M resistors from battery + to GND, the
+// midpoint to D2, and 0.1 uF from D2 to GND. Without the define the pin is
+// left alone and the status line has no vbat field (a floating pin would
+// report nonsense).
+//
+// The pack is read at the start of each sync, before the radio comes on,
+// so the figure is the resting voltage and not one sagging under load.
+// It is reported, nothing more: no low-battery shutdown yet.
+#if defined(MARTEN_VBAT) && defined(MARTEN_PIN_VBAT)
+static const bool HAVE_VBAT = true;
+static const int  PIN_VBAT  = MARTEN_PIN_VBAT;
+#else
+static const bool HAVE_VBAT = false;
+static const int  PIN_VBAT  = -1;
+#endif
+RTC_DATA_ATTR static float g_vbat = 0;
+
+static void readVbat() {
+    if (!HAVE_VBAT) return;
+    // analogReadMilliVolts applies the chip's factory calibration. The
+    // divider halves the pack voltage.
+    uint32_t mv = 0;
+    const int N = 16;
+    for (int i = 0; i < N; i++) mv += analogReadMilliVolts(PIN_VBAT);
+    g_vbat = (float)mv / N * 2.0f / 1000.0f;
+}
+
 // ---------------------------------------------------------------- time --
 
 // Same rule and same arithmetic as fisher's localOffset().
@@ -926,13 +958,15 @@ static void s2Sync() {
     snprintf(wxField, sizeof(wxField), " wx=%s wx_age=%s",
              wxStatusName((WxStatus)g_wxStatus), wxAge);
 #endif
+    char vbatField[16] = "";
+    if (HAVE_VBAT) snprintf(vbatField, sizeof(vbatField), " vbat=%.2f", g_vbat);
     char hb[640];
     snprintf(hb, sizeof(hb),
         "up=%lu wall=%lu fw=marten rssi=%d "
         "tz=%.2f dst=%ld drift_s=%ld updates=%lu refresh_ms=%ld cfg=%s "
         "sync_s=%ld redraw_s=%ld offset_s=%ld advance_s=%ld rot=%ld awake_s=%ld full_s=%ld "
         "wakes=%lu sync_ms=%ld chip=%s drift_ms=%ld raw_ppm=%.0f rate_ppm=%.0f rate_src=%s "
-        "time_src=%s rtt_ms=%ld nap_ms=%ld%s",
+        "time_src=%s rtt_ms=%ld nap_ms=%ld%s%s",
         (unsigned long)(millis() / 1000), (unsigned long)time(nullptr),
         (int)WiFi.RSSI(),
         localOffset(time(nullptr)) / 3600.0f, g_dstRule,
@@ -941,7 +975,7 @@ static void s2Sync() {
         g_rotation, g_bootAwakeS, g_fullRefreshS, (unsigned long)g_wakes, g_lastSyncMs,
         ESP.getChipModel(), g_lastDriftMs, g_rawPpm, g_rateValid ? g_ratePpm : 0.0f,
         !g_rateValid ? "none" : g_rateFromHint ? "stored" : "measured",
-        g_timeSrc, g_timeRttMs, g_lastNapMs, wxField);
+        g_timeSrc, g_timeRttMs, g_lastNapMs, wxField, vbatField);
     int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb, HEARTBEAT_TTL_S);
 
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
@@ -1063,6 +1097,7 @@ static bool timeFromNtp(int64_t* trueUs, uint32_t* atMicros) {
 static void doSync() {
     unsigned long m0 = millis();
     bool hadTime = timeValid();
+    readVbat();                 // before the radio loads the pack
     applyRate();
     // Our clock's opinion of the time, tied to micros() so it can be
     // carried forward to the instant the true time is known.
@@ -1279,6 +1314,7 @@ void setup() {
 
     if (cold) {
         Serial.printf("atomichron marten: cold boot on %s\n", ESP.getChipModel());
+        if (HAVE_VBAT) { readVbat(); Serial.printf("vbat %.3f V\n", g_vbat); }
         show(-1, 0);            // --:-- until the time is known
     }
 
