@@ -205,6 +205,21 @@ vars:
       this only acts on backward corrections such as the autumn clock
       change.
 
+  # ---- Weather ---------------------------------------------------------
+
+  wx_location:
+    type: string
+    default: ""
+    scope: [device]
+    help: |
+      Where this clock is, as "<lat>,<lon>" in decimal degrees, e.g.
+      "40.71,-74.01". Two decimal places is plenty. Empty means no
+      weather for this clock.
+
+      Read by the weather job (jobs/wx), not by the clock. The clock must
+      also be on that job's own list. There is no app-wide value on
+      purpose: every clock can read and write the app-wide settings.
+
   # ---- Written by the clocks themselves -------------------------------
 
   learned_rate_ppm:

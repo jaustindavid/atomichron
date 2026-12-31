@@ -22,3 +22,11 @@ pcb/*/out/
 # Local Python environment and generated case models; rebuild with mech/case75/case75.py
 mech/.venv/
 mech/case75/out/
+
+# OpenWeather API key for the weather job, and saved raw replies.
+OW_API_KEY.txt
+jobs/wx/out/
+__pycache__/
+
+# The weather job's configuration holds its Stra2us secret.
+jobs/wx/config.json
