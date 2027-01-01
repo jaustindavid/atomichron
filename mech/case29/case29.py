@@ -5,11 +5,11 @@ at whoever is sitting in front of it.
 
 Three printed parts, none needing supports:
 
-  tub    printed back down. A box open at the front: the cell lies along
-         the bottom, the charger lies flat on the back wall at the left
-         end with its socket through the left side, and the XIAO goes in
-         the space above the cell. Its top and bottom walls are what the
-         display module's board rests on.
+  tub    printed on its back. A box open at the front: the cell lies
+         along the bottom, the charger stands against the back at the
+         left end with its socket through the left side, and the XIAO
+         goes in the space above the cell. Its top and bottom walls are
+         what the display module's board rests on.
   bezel  printed face down. Window, a pocket for the module, four M3
          holes. Screwed to the tub, it traps the module.
   clamp  a bar screwed across the USB socket, so that plugging and
@@ -19,13 +19,29 @@ Why no back cover: everything loads from the front before the bezel goes
 on, so the back can be one flat wall on the print bed. The charge port is
 the only thing needed from outside.
 
-The lean comes from the bottom, which is cut on a slope: set down on it,
-the case tips back by LEAN degrees. It cannot come from a foot behind the
-back wall, which is flat on the bed.
+The box itself is square, so the display, the screws and the cell bay
+are all built square to the face. The lean is two wedges added to it: a
+thin one under the front, and a heel behind, which fills the space from
+the tilted back of the box to an upright plane through its top rear edge.
+Seen from the side the clock is a wedge with a vertical back, standing
+on the whole depth of the heel and the box.
 
-Frame used throughout: looking at the FRONT of the clock, x to the right,
-y up, z towards you. z = 0 is the back of the tub. y = 0 is the bottom of
-the box before the sloped base is added below it.
+The heel is also where the tub lies on the print bed, so in printing the
+box leans LEAN degrees. That is a gentle overhang for walls, but it would
+turn the flat roof of the charge-port opening into a sloped one. So the
+charger is the one thing NOT built square to the face: it stands against
+the upright back, inside the heel, and its opening prints with a flat
+roof as it did on the 7.5" case. It also puts the plug level in use.
+
+Two frames:
+  case   looking at the FRONT of the clock, x to the right, y up the
+         face, z out of the face. z = 0 is the back of the box, y = 0 its
+         bottom.
+  stand  the clock as it stands: same x, Y straight up from the desk, Z
+         level and forward. Z = 0 is the upright back, Y = 0 the desk.
+         This is also how the tub lies on the bed (Z up).
+Everything is assembled in the case frame; from_stand() brings in what is
+built in the stand frame.
 
 THE MODULE'S NUMBERS ARE FROM THE DATA SHEET AND FROM MEMORY, not yet
 from the part. Check the ones marked CHECK before printing.
@@ -61,7 +77,7 @@ USB_SOCKET_W, USB_SOCKET_H = 9.0, 3.2
 CELL_D, CELL_L = 21.3, 70.6   # 21700; given as 21 x 70.6
 
 # ---- chosen ----------------------------------------------------------------
-LEAN = 12.0                   # degrees back from upright
+LEAN = 15.0                   # degrees back from upright
 WALL = 3.2
 BACK = 1.6                    # the tub's back wall
 CORNER_R = 3.0
@@ -110,12 +126,29 @@ BAY_X0 = WALL + CHG_L + 0.3 + BAY_END_WALL
 BAY_X1 = BAY_X0 + BAY_L                # the tub's right wall starts here
 CELL_Y = CAV_Y0 + BAY_W / 2
 CELL_Z = BACK + CELL_D / 2 + 0.15
-CHG_Y = (CAV_Y0 + CAV_Y1) / 2          # charger centre line
-PAD_TOP = BACK + CHG_PAD
-BOSS_TOP = PAD_TOP + CHG_PCB_T + USB_SOCKET_H     # level with the socket's top
-BOSS_DY = CHG_W / 2 + 0.25 + 1.2 + BOSS / 2       # boss centres, from CHG_Y
-CLAMP_CX = WALL + CLAMP_X
 TAN = math.tan(math.radians(LEAN))
+SIN, COS = math.sin(math.radians(LEAN)), math.cos(math.radians(LEAN))
+# The charger, in the stand frame: flat against the upright back.
+CHG_YS = 22.6                          # centre line, above the desk
+PAD_TOP = BACK + CHG_PAD               # Z of the pad the board lies on
+BOSS_TOP = PAD_TOP + CHG_PCB_T + USB_SOCKET_H     # level with the socket's top
+BOSS_DY = CHG_W / 2 + 0.25 + 1.2 + BOSS / 2       # boss centres, from CHG_YS
+CLAMP_CX = WALL + CLAMP_X
+CHG_X1 = WALL + CHG_L + 0.3            # inner end of the charger's bay
+
+
+def from_stand(m):
+    """Stand frame to case frame: lean it back about the rear desk edge."""
+    return m.rotate((LEAN, 0, 0)).translate((0, H * SIN * SIN, -H * SIN * COS))
+
+
+def to_stand(m):
+    return m.translate((0, -H * SIN * SIN, H * SIN * COS)).rotate((-LEAN, 0, 0))
+
+
+def stand_point(x, ys, zs):
+    """A stand-frame point, in the case frame."""
+    return (x, ys * COS - zs * SIN + H * SIN * SIN, ys * SIN + zs * COS - H * SIN * COS)
 
 
 def box(x0, y0, z0, x1, y1, z1):
@@ -140,12 +173,21 @@ def base(z0, z1):
     plane y = -z tan(LEAN), on which the clock stands."""
     # Drawn in (u, v) = (-z, y) and turned +90 deg about y, which sends
     # the extrusion to x and u to -z.
-    pts = [(-ZF, -ZF * TAN), (0.0, 0.0), (-ZF, 0.0)]
-    cs = CrossSection([pts])
-    if cs.area() < 0:
-        cs = CrossSection([pts[::-1]])
+    # Anticlockwise; a clockwise outline gives an empty shape.
+    cs = CrossSection([[(-ZF, -ZF * TAN), (0.0, 0.0), (-ZF, 0.0)]])
+    assert cs.area() > 0
     wedge = cs.extrude(W).rotate((0, 90, 0))
     return wedge ^ box(-1, -ZF, z0, W + 1, 1, z1)
+
+
+def heel():
+    """Behind the box: from its tilted back to the upright plane through
+    its top rear edge, down to the desk. Built in the stand frame."""
+    # Anticlockwise in (-Z, Y); a clockwise outline gives an empty shape.
+    cs = CrossSection([[(0.0, 0.0), (0.0, H * COS), (-H * SIN, 0.0)]])
+    assert cs.area() > 0
+    m = from_stand(cs.extrude(W).rotate((0, 90, 0)))
+    return m ^ outline(-2 * H, 0.001)      # same rounded top corners as the box
 
 
 def screws():
@@ -180,34 +222,44 @@ def make_tub():
     # right one comes up in the 4 mm between the wall top and the board.)
     m -= box(ex0 - 1, CELL_Y - 2.5, BAY_TOP - 5, BAY_X0, CELL_Y + 2.5, DT + 1)
 
-    # Charger, flat on the back wall with its socket through the left
-    # side: a pad under the socket end, a rail each side, and the cell
-    # bay's end wall (lengthened) as the stop behind it.
+    m += base(0, DT) + heel()
+
+    # Charger bay. Everything from here to the end of the charger is in
+    # the stand frame: upright back wall BACK thick, and the board flat
+    # against it. First open the way from the box's cavity back into the
+    # heel, only behind the wiring zone, so the heel beyond the board's
+    # inner end is left as its stop.
     chw = CHG_W / 2 + 0.25
+    reach = BOSS_DY + BOSS / 2 + 0.3
+    m -= from_stand(box(WALL, CHG_YS - reach, BACK, CHG_X1, CHG_YS + reach, 60)) \
+        ^ box(WALL, CAV_Y0, -2 * H, CHG_X1, CAV_Y1, BACK + 0.01)
+    # A pad under the socket end, a rail each side.
     rail_top = PAD_TOP + 3.0
-    m += box(WALL, CHG_Y - chw, BACK, WALL + 20, CHG_Y + chw, PAD_TOP)
-    m += box(WALL, CHG_Y - chw - 1.2, BACK, WALL + CHG_L + 0.3, CHG_Y - chw, rail_top)
-    m += box(WALL, CHG_Y + chw, BACK, WALL + CHG_L + 0.3, CHG_Y + chw + 1.2, rail_top)
-    m += box(ex0, CAV_Y0, BACK, ex0 + 1.2, CHG_Y + chw + 1.2, rail_top)
+    feat = box(WALL, CHG_YS - chw, BACK - 0.5, WALL + 20, CHG_YS + chw, PAD_TOP)
+    feat += box(WALL, CHG_YS - chw - 1.2, BACK - 0.5, CHG_X1, CHG_YS - chw, rail_top)
+    feat += box(WALL, CHG_YS + chw, BACK - 0.5, CHG_X1, CHG_YS + chw + 1.2, rail_top)
     # Bosses for the clamp bar, level with the top of the socket.
-    for s in (-1, 1):
-        by = CHG_Y + s * BOSS_DY
-        m += box(CLAMP_CX - BOSS / 2, by - BOSS / 2, BACK, CLAMP_CX + BOSS / 2, by + BOSS / 2, BOSS_TOP)
-        m -= cyl(CLAMP_CX, by, 0.8, BOSS_TOP + 1, SCREW_PILOT_D)
+    cuts = Manifold()
+    for sgn in (-1, 1):
+        by = CHG_YS + sgn * BOSS_DY
+        feat += box(CLAMP_CX - BOSS / 2, by - BOSS / 2, BACK - 0.5,
+                    CLAMP_CX + BOSS / 2, by + BOSS / 2, BOSS_TOP)
+        cuts += cyl(CLAMP_CX, by, 0.8, BOSS_TOP + 1, SCREW_PILOT_D)
     # Socket opening, and outside it a recess for the plug's moulded body.
     uz = PAD_TOP + CHG_PCB_T + USB_SOCKET_H / 2
-    m -= box(-1, CHG_Y - USB_RECESS_W / 2, uz - USB_RECESS_H / 2,
-             WALL - USB_WEB, CHG_Y + USB_RECESS_W / 2, uz + USB_RECESS_H / 2)
-    m -= box(-1, CHG_Y - USB_SOCKET_W / 2 - 0.3, uz - USB_SOCKET_H / 2 - 0.3,
-             WALL + 1, CHG_Y + USB_SOCKET_W / 2 + 0.3, uz + USB_SOCKET_H / 2 + 0.3)
-    # Vent slots through the back wall, under the charger's inner end
+    cuts += box(-1, CHG_YS - USB_RECESS_W / 2, uz - USB_RECESS_H / 2,
+                WALL - USB_WEB, CHG_YS + USB_RECESS_W / 2, uz + USB_RECESS_H / 2)
+    cuts += box(-1, CHG_YS - USB_SOCKET_W / 2 - 0.3, uz - USB_SOCKET_H / 2 - 0.3,
+                WALL + 1, CHG_YS + USB_SOCKET_W / 2 + 0.3, uz + USB_SOCKET_H / 2 + 0.3)
+    # Vent slots through the upright back, behind the charger's inner end
     # where it overhangs the pad. The charge light shows through them.
     for dy in (-4.0, 0.0, 4.0):
-        m -= box(WALL + 21, CHG_Y + dy - 0.8, -1, WALL + 27, CHG_Y + dy + 0.8, BACK + 0.01)
+        cuts += box(WALL + 21, CHG_YS + dy - 0.8, -1, WALL + 27, CHG_YS + dy + 0.8, BACK + 0.01)
+    m = m + from_stand(feat) - from_stand(cuts)
 
     for x, y in screws():
         m -= cyl(x, y, DT - SCREW_PILOT_DEPTH, DT + 1, SCREW_PILOT_D)
-    return m + base(0, DT)
+    return m
 
 
 def make_bezel():
@@ -229,11 +281,11 @@ def make_bezel():
 
 def make_clamp():
     """In place: across the two bosses and the top of the socket."""
-    y0, y1 = CHG_Y - BOSS_DY - BOSS / 2, CHG_Y + BOSS_DY + BOSS / 2
+    y0, y1 = CHG_YS - BOSS_DY - BOSS / 2, CHG_YS + BOSS_DY + BOSS / 2
     m = box(CLAMP_CX - BOSS / 2, y0, BOSS_TOP, CLAMP_CX + BOSS / 2, y1, BOSS_TOP + CLAMP_T)
     for s in (-1, 1):
-        m -= cyl(CLAMP_CX, CHG_Y + s * BOSS_DY, BOSS_TOP - 1, BOSS_TOP + CLAMP_T + 1, SCREW_CLEAR_D)
-    return m
+        m -= cyl(CLAMP_CX, CHG_YS + s * BOSS_DY, BOSS_TOP - 1, BOSS_TOP + CLAMP_T + 1, SCREW_CLEAR_D)
+    return from_stand(m)
 
 
 def stand_ins():
@@ -245,10 +297,13 @@ def stand_ins():
     x0 = BAY_X0 + BUTTON_H + TERM_T
     parts["cell"] = Manifold.cylinder(CELL_L, CELL_D / 2, CELL_D / 2, 64) \
         .rotate((0, 90, 0)).translate((x0, CELL_Y, CELL_Z))
-    parts["charger"] = box(WALL, CHG_Y - CHG_W / 2, PAD_TOP,
-                           WALL + CHG_L, CHG_Y + CHG_W / 2, PAD_TOP + CHG_PCB_T)
-    parts["socket"] = box(WALL, CHG_Y - USB_SOCKET_W / 2, PAD_TOP + CHG_PCB_T,
-                          WALL + 7.3, CHG_Y + USB_SOCKET_W / 2, BOSS_TOP)
+    parts["charger"] = from_stand(box(WALL, CHG_YS - CHG_W / 2, PAD_TOP,
+                                      WALL + CHG_L, CHG_YS + CHG_W / 2, PAD_TOP + CHG_PCB_T))
+    parts["socket"] = from_stand(box(WALL, CHG_YS - USB_SOCKET_W / 2, PAD_TOP + CHG_PCB_T,
+                                     WALL + 7.3, CHG_YS + USB_SOCKET_W / 2, BOSS_TOP))
+    # Whatever stands on the back of the display board, bar the plug.
+    parts["board parts"] = box(PCB_X0 + 3, PCB_Y0 + REST + 0.5, DT - COMP_CLR + 0.2,
+                               PCB_X1 - 1, PCB_Y1 - REST - 0.5, DT)
     return parts
 
 
@@ -268,8 +323,10 @@ def main():
     tub, bezel, clamp = make_tub(), make_bezel(), make_clamp()
     parts = {"tub": tub, "bezel": bezel, "clamp": clamp}
 
-    print(f"outside {W:.1f} wide x {H:.1f} tall x {ZF:.1f} deep, "
-          f"plus a base {ZF * TAN:.1f} deep at the front; leans {LEAN:.0f} deg")
+    st = to_trimesh(to_stand(tub + bezel)).bounds
+    print(f"box {W:.1f} wide x {H:.1f} up the face x {ZF:.1f} deep; leans {LEAN:.0f} deg")
+    print(f"standing: {st[1][1] - st[0][1]:.1f} tall, {st[1][2] - st[0][2]:.1f} deep at the desk, "
+          f"{ZF / COS:.1f} deep at the top rear edge's height")
     x0, y0, x1, y1 = window_rect()
     print(f"window {x1 - x0:.1f} x {y1 - y0:.1f}, its left edge {x0:.1f} from the case's left")
     room = BAY_L + 2 * TERM_RECESS - 2 * TERM_T - BUTTON_H
@@ -277,8 +334,9 @@ def main():
           f"(free {SPRING_FREE}, solid {SPRING_SOLID})")
     print(f"space above the cell: {BAY_X1 - BAY_X0:.1f} x {CAV_Y1 - CAV_Y0 - BAY_W - DIVIDER_T:.1f} "
           f"x {DT - BACK:.1f} deep (a XIAO is 21 x 17.8, so it goes in on edge)")
-    print(f"wiring zone: {BAY_X0 - BAY_END_WALL - WALL:.1f} wide; "
-          f"{DT - BOSS_TOP - CLAMP_T:.1f} deep in front of the clamp")
+    clamp_front = stand_point(0, CHG_YS + BOSS_DY, BOSS_TOP + CLAMP_T)[2]
+    print(f"wiring zone: {BAY_X0 - BAY_END_WALL - WALL:.1f} wide; at least "
+          f"{DT - clamp_front:.1f} deep between the clamp and the display board")
 
     ok = True
     for name, m in parts.items():
@@ -298,21 +356,30 @@ def main():
                 ok = False
 
     uz = PAD_TOP + CHG_PCB_T + USB_SOCKET_H / 2
+    sp = stand_point
     probes = [
-        ("socket opening is open", not solid_at(tub, WALL / 2, CHG_Y, uz)),
-        ("plug recess is open", not solid_at(tub, 0.5, CHG_Y + 5.5, uz)),
-        ("web behind the recess", solid_at(tub, WALL - 0.5, CHG_Y + 5.5, uz)),
+        ("socket opening is open", not solid_at(tub, *sp(WALL / 2, CHG_YS, uz))),
+        ("plug recess is open", not solid_at(tub, *sp(0.5, CHG_YS + 5.5, uz))),
+        ("web behind the recess", solid_at(tub, *sp(WALL - 0.5, CHG_YS + 5.5, uz))),
+        ("upright back behind the charger", solid_at(tub, *sp(WALL + 10, CHG_YS, BACK / 2))),
+        ("pad under the socket", solid_at(tub, *sp(WALL + 10, CHG_YS, PAD_TOP - 0.3))),
+        ("room for the charger board", not solid_at(tub, *sp(WALL + 24, CHG_YS, PAD_TOP + 0.5))),
+        ("room above the socket to the cavity", not solid_at(tub, *sp(WALL + 10, CHG_YS, BOSS_TOP + 6))),
+        ("stop behind the charger", solid_at(tub, *sp(CHG_X1 + 0.6, CHG_YS - 6, PAD_TOP + 0.5))),
+        ("rail beside the charger", solid_at(tub, *sp(WALL + 24, CHG_YS + CHG_W / 2 + 0.85, PAD_TOP + 1))),
+        ("clamp boss pilot", not solid_at(tub, *sp(CLAMP_CX, CHG_YS + BOSS_DY, BOSS_TOP - 2))),
+        ("skin behind the boss pilot", solid_at(tub, *sp(CLAMP_CX, CHG_YS + BOSS_DY, 0.4))),
+        ("vent slot", not solid_at(tub, *sp(WALL + 24, CHG_YS, BACK / 2))),
+        ("heel behind the cell", solid_at(tub, W / 2, CELL_Y, -2.0)),
+        ("no heel above the top rear edge", not solid_at(tub, W / 2, H + 0.5, -0.5)),
         ("left terminal well", not solid_at(tub, BAY_X0 - 0.3, CELL_Y, CELL_Z)),
         ("right terminal well", not solid_at(tub, BAY_X1 + 0.3, CELL_Y, CELL_Z)),
         ("ledge under the terminal", solid_at(tub, BAY_X0 - 0.3, CELL_Y, CELL_Z - TERM_H / 2 - 0.5)),
         ("board rests on the bottom wall", solid_at(tub, W / 2, PCB_Y0 + 0.7, DT - 0.1)),
         ("board rests on the top wall", solid_at(tub, W / 2, PCB_Y1 - 0.7, DT - 0.1)),
-        ("clamp boss pilot", not solid_at(tub, CLAMP_CX, CHG_Y + BOSS_DY, BOSS_TOP - 2)),
-        ("skin under the boss pilot", solid_at(tub, CLAMP_CX, CHG_Y + BOSS_DY, 0.4)),
         ("bezel screw pilot", not solid_at(tub, SCREW_X, SCREW_Y, DT - 5)),
-        ("vent slot", not solid_at(tub, WALL + 24, CHG_Y, BACK / 2)),
         ("base under the front", solid_at(bezel, W / 2, -ZF * TAN + 1.0, ZF - 0.5)),
-        ("no base under the back", not solid_at(tub, W / 2, -0.5, 0.5)),
+        ("no base under the box's back edge", not solid_at(tub, W / 2, -0.5, 0.5)),
         ("window is open", not solid_at(bezel, (x0 + x1) / 2, (y0 + y1) / 2, ZF - 0.5)),
         ("face over the glass edge", solid_at(bezel, x0 - 1.5, (y0 + y1) / 2, ZF - 0.5)),
         ("pocket is open", not solid_at(bezel, PCB_X0 + 1, PCB_Y0 + 1, DT + 1)),
@@ -323,31 +390,35 @@ def main():
             ok = False
     print(f"{len(probes)} probes, {sum(g for _, g in probes)} good")
 
-    # Will it stand? Centre of mass of the printed parts (taken as 60%
-    # solid PETG) and the bought ones, then how much further back it would
-    # have to tip before going over its back bottom edge.
+    # Will it stand? Centre of mass of the printed parts (taken as 40%
+    # solid PETG: walls plus light infill) and the bought ones, in the
+    # stand frame, then how far it must be tipped to go over the rear or
+    # the front edge of what it stands on.
     items = []
     for m in (tub, bezel):
-        t = to_trimesh(m)
-        items.append((t.volume / 1000 * 1.27 * 0.6, t.center_mass))
-    items.append((70.0, np.array([BAY_X0 + 2 + CELL_L / 2, CELL_Y, CELL_Z])))          # cell
-    items.append((12.0, np.array([(PCB_X0 + PCB_X1) / 2, (PCB_Y0 + PCB_Y1) / 2, DT + 1])))  # display
-    items.append((6.0, np.array([WALL + 10, CHG_Y, 8.0])))                              # charger, XIAO
+        t = to_trimesh(to_stand(m))
+        items.append((t.volume / 1000 * 1.27 * 0.4, t.center_mass))
+
+    def at(x, y, z):        # a case-frame point, in the stand frame
+        return to_trimesh(to_stand(box(x - .5, y - .5, z - .5, x + .5, y + .5, z + .5))).center_mass
+    items.append((70.0, at(BAY_X0 + 2 + CELL_L / 2, CELL_Y, CELL_Z)))                  # cell
+    items.append((12.0, at((PCB_X0 + PCB_X1) / 2, (PCB_Y0 + PCB_Y1) / 2, DT + 1)))     # display
+    items.append((6.0, at(WALL + 10, H / 2, 8.0)))                                     # charger, XIAO
     mass = sum(w for w, _ in items)
     cg = sum(w * c for w, c in items) / mass
-    back_margin = math.degrees(math.atan2(cg[2], cg[1])) - LEAN
-    front = np.array([ZF, -ZF * TAN])
-    fwd_margin = math.degrees(math.atan2(front[0] - cg[2], cg[1] - front[1])) + LEAN
-    print(f"about {mass:.0f} g; tips over backwards after {back_margin:.0f} deg more, "
-          f"forwards after {fwd_margin:.0f} deg")
-    ok &= back_margin > 10
+    back_margin = math.degrees(math.atan2(cg[2], cg[1]))
+    foot = H * SIN + ZF / COS          # desk contact, rear edge to front edge
+    fwd_margin = math.degrees(math.atan2(foot - cg[2], cg[1]))
+    print(f"about {mass:.0f} g, standing on {foot:.1f} mm of depth; goes over backwards "
+          f"after {back_margin:.0f} deg of tipping, forwards after {fwd_margin:.0f} deg")
+    ok &= back_margin > 15 and fwd_margin > 15
     print("checks passed" if ok else "CHECKS FAILED")
 
     # Each part is written lying as it prints.
     flat = {
-        "tub": tub.translate((0, ZF * TAN, 0)),                              # back down
+        "tub": to_stand(tub),                                               # upright back down
         "bezel": bezel.rotate((0, 180, 0)).translate((W, ZF * TAN, ZF)),     # face down
-        "clamp": clamp.translate((0, 0, -BOSS_TOP)),
+        "clamp": to_stand(clamp).translate((0, 0, -BOSS_TOP)),
     }
     for name, m in flat.items():
         t = to_trimesh(m)
