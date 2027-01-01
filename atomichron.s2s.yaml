@@ -217,8 +217,22 @@ vars:
       weather for this clock.
 
       Read by the weather job (jobs/wx), not by the clock. The clock must
-      also be on that job's own list. There is no app-wide value on
-      purpose: every clock can read and write the app-wide settings.
+      also be on that job's list (wx_devices). There is no app-wide value
+      on purpose: every clock can read and write the app-wide settings.
+
+  wx_devices:
+    type: string
+    default: ""
+    scope: [device]
+    help: |
+      The clocks the weather job serves: device names separated by commas
+      or spaces, e.g. "marlo_marten,felix_fisher". Set it on the JOB's own
+      client id, not on a clock:
+        stra2us set atomichron_wx wx_devices "marlo_marten,felix_fisher"
+
+      Read by the weather job (jobs/wx) only. Each clock listed also needs
+      a wx_location and the job's two permissions for it. Empty or unset
+      makes the job fail its run, so it cannot quietly serve nobody.
 
   temp_unit:
     label: "Temperature unit"

@@ -34,11 +34,34 @@ def load_config(path):
             raise ValueError("%s is missing" % k)
     if not re.fullmatch("[0-9a-fA-F]{64}", c["secret_hex"]):
         raise ValueError("secret_hex is not 64 hex characters")
-    d = c.get("devices")
-    if not isinstance(d, list) or not d or \
-            not all(isinstance(x, str) and re.fullmatch("[A-Za-z0-9_-]+", x) for x in d):
-        raise ValueError("devices is not a list of device names")
+    if not re.fullmatch("[A-Za-z0-9_-]+", c["client_id"]):
+        raise ValueError("client_id is not a plain name")
     return c
+
+
+def devices_key(client_id):
+    """Where the list of clocks is kept: the job's own device-scope key."""
+    return "%s/%s/wx_devices" % (APP, client_id)
+
+
+def load_devices(client, key):
+    """The clocks to serve, from Stra2us. Raises ValueError with the reason.
+
+    Names separated by commas or spaces. An empty or missing list is an
+    error, not "nothing to do": a job that quietly serves no clocks looks
+    healthy while every clock's forecast goes stale.
+    """
+    try:
+        text = client.get_text(key)
+    except Stra2usError as e:
+        raise ValueError("could not read %s: %s" % (key, e)) from None
+    names = [x for x in re.split(r"[,\s]+", text or "") if x]
+    if not names:
+        raise ValueError("%s is not set or is empty" % key)
+    bad = [x for x in names if not re.fullmatch("[A-Za-z0-9_-]+", x)]
+    if bad:
+        raise ValueError("%s has a name that is not a device name" % key)
+    return names
 
 
 def run(client, devices, fetch, now=time.time, dry_run=False, log=print):
@@ -103,11 +126,20 @@ def main():
         return 1
 
     client = Client(c["server"], c["client_id"], c["secret_hex"])
-    n = run(client, c["devices"], lambda lat, lon: openweather.fetch(lat, lon, key),
-            dry_run=a.dry_run)
-    line = "%s places=%d clocks=%d skipped=%d failed=%d" % (
-        "ok" if not n["failed"] else "FAILED",
-        n["places"], n["clocks"], n["skipped"], n["failed"])
+    if "devices" in c:
+        print("config: \"devices\" is no longer used; the list is the Stra2us key %s"
+              % devices_key(c["client_id"]), file=sys.stderr)
+    try:
+        devices = load_devices(client, devices_key(c["client_id"]))
+    except ValueError as e:
+        print("device list: %s" % e, file=sys.stderr)
+        devices, line = None, "FAILED no device list"
+    if devices is not None:
+        n = run(client, devices, lambda lat, lon: openweather.fetch(lat, lon, key),
+                dry_run=a.dry_run)
+        line = "%s places=%d clocks=%d skipped=%d failed=%d" % (
+            "ok" if not n["failed"] else "FAILED",
+            n["places"], n["clocks"], n["skipped"], n["failed"])
     print(line)
     if not a.dry_run:
         try:
@@ -115,7 +147,7 @@ def main():
         except Stra2usError as e:
             print("could not publish the report: %s" % e, file=sys.stderr)
             return 1
-    return 1 if n["failed"] else 0
+    return 1 if line.startswith("FAILED") else 0
 
 
 if __name__ == "__main__":

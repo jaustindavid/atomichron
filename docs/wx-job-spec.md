@@ -141,11 +141,22 @@ apart, the first being the hour in progress, temperatures to two decimals
 The job is one more Stra2us HMAC client (suggested id `atomichron_wx`).
 Its secret lives with the job, not in this repository.
 
-**The list of clocks is in the job's own configuration.** Device
-credentials cannot list keys, and the admin API would need an admin login,
-which is far more power than a weather job should hold.
+**The list of clocks is a Stra2us key the job reads:**
+`atomichron/<job's client id>/wx_devices`, device names separated by
+commas or spaces. Device credentials cannot list keys, and the admin API
+would need an admin login, which is far more power than a weather job
+should hold, so the list has to be written down somewhere. It used to be
+in the job's configuration file; it moved so that adding a clock is done
+in one place, Stra2us, along with its location and permissions.
 
-It gets only what it needs. For each clock on the list:
+The key sits under the job's own name and not under `atomichron/public/`
+because every clock can read and write the app-wide settings, and no
+clock has any business with this list. A missing, empty or unreadable
+list fails the run (`FAILED no device list`): serving no clocks must not
+look like success.
+
+It gets only what it needs: `atomichron/<job's client id>/wx_devices` as
+`r`, and for each clock on the list:
 
 | Prefix | Access |
 |---|---|
@@ -154,7 +165,8 @@ It gets only what it needs. For each clock on the list:
 
 plus `atomichron/public/wx_job` as `rw` for the report. Read and write on
 all of `atomichron` would let it change every clock's settings. Adding a
-clock therefore means two steps: the job's list and its permissions.
+clock therefore means two steps besides its location: the job's list and
+its permissions.
 
 The admin screens treat any client with access under `atomichron/` as a
 device, so `atomichron_wx` will appear in the device list. That is

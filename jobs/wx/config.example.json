@@ -1,6 +1,5 @@
 {
   "server": "http://stra2us.example.com:8153",
   "client_id": "atomichron_wx",
-  "secret_hex": "<64 hex characters from the Stra2us admin console>",
-  "devices": ["marlo_marten"]
+  "secret_hex": "<64 hex characters from the Stra2us admin console>"
 }

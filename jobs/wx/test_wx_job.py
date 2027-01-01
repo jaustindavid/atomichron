@@ -25,6 +25,25 @@ class FakeClient:
         self.written[key] = text
 
 
+class Devices(unittest.TestCase):
+    KEY = "atomichron/atomichron_wx/wx_devices"
+
+    def load(self, value, broken=()):
+        c = FakeClient({}, broken)
+        c.kv[self.KEY] = value
+        return wx_job.load_devices(c, wx_job.devices_key("atomichron_wx"))
+
+    def test_commas_spaces_and_newlines_all_separate(self):
+        self.assertEqual(self.load("a, b_1,c-2\n d ,"), ["a", "b_1", "c-2", "d"])
+
+    def test_missing_empty_bad_or_unreadable_is_an_error(self):
+        for value in (None, "", " , ", "a,b/c", "a,../public"):
+            with self.assertRaises(ValueError):
+                self.load(value)
+        with self.assertRaises(ValueError):
+            self.load("a", broken=(self.KEY,))
+
+
 class Run(unittest.TestCase):
     def go(self, client, devices, fetch=None, **kw):
         self.calls, self.log = [], []
