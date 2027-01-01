@@ -33,7 +33,7 @@ MARTEN_FQBN ?= esp32:esp32:$(MARTEN_BOARD)
 MARTEN_DIAG  = $(if $(DIAG),--build-property compiler.cpp.extra_flags=-DMARTEN_TIME_DIAG)
 MARTEN_DIR   = build/marten-$(DEVICE)/marten
 MARTEN_OUT   = build/marten-$(DEVICE)/out
-SHARED_SRC   = Stra2us.h Stra2us.cpp hmac_sha256.h hmac_sha256.cpp sha256.h sha256.cpp wx.h
+SHARED_SRC   = Stra2us.h Stra2us.cpp hmac_sha256.h hmac_sha256.cpp sha256.h sha256.cpp wx.h face29.h
 
 # The stepper (mechanical) clock is also a Photon 2 build. Its Stra2us and
 # crypto sources are the same files fisher uses, copied in at build time

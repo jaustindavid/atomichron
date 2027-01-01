@@ -94,8 +94,10 @@
 #if MARTEN_PANEL == 75
 #include "font75.h"     // letters and digits for the band under the time
 #include "icons75.h"    // weather pictures
-#include "wx.h"         // reading the forecast (docs/wx-job-spec.md)
+#else
+#include "face29.h"     // the 2.9" face's digits, letters and pictures (shared with fisher)
 #endif
+#include "wx.h"         // reading the forecast (docs/wx-job-spec.md)
 
 // ---------------------------------------------------------------- pins --
 
@@ -157,13 +159,12 @@ RTC_DATA_ATTR static long g_bootAwakeS    = 120;
 RTC_DATA_ATTR static long g_rotation      = 0;
 RTC_DATA_ATTR static long g_fullRefreshS  = 3600;
 
-#if MARTEN_PANEL == 75
-// Weather, shown on the 7.5" face only (docs/wx-job-spec.md).
+// Weather (docs/wx-job-spec.md). Both faces show it; only the 7.5" one
+// has room to say "Feels like" over the number.
 RTC_DATA_ATTR static long g_wxLeadS    = 1800;    // show the hour containing now + this
 RTC_DATA_ATTR static long g_wxMaxAgeS  = 43200;   // oldest forecast worth showing
 RTC_DATA_ATTR static long g_wxFeels    = 1;       // 1 = "feels like", 0 = actual
 RTC_DATA_ATTR static long g_tempUnit   = 0;       // 0 = Fahrenheit, 1 = Celsius
-#endif
 
 struct Tunable { const char* key; long* value; long def; long lo; long hi; };
 static const Tunable TUNABLES[] = {
@@ -176,22 +177,20 @@ static const Tunable TUNABLES[] = {
     { "boot_awake_s",     &g_bootAwakeS,    120,       30,   3600 },
     { "display_rotation", &g_rotation,      0,         0,    1 },
     { "full_refresh_s",   &g_fullRefreshS,  3600,      300,  86400 },
-#if MARTEN_PANEL == 75
     { "wx_lead_s",        &g_wxLeadS,       1800,      0,    21600 },
     { "wx_max_age_s",     &g_wxMaxAgeS,     43200,     3600, 172800 },
     { "wx_feels_like",    &g_wxFeels,       1,         0,    1 },
     { "temp_unit",        &g_tempUnit,      0,         0,    1 },
-#endif
 };
 
 RTC_DATA_ATTR static int64_t  g_lastSync     = 0;
 RTC_DATA_ATTR static int64_t  g_lastSyncTry  = 0;
 RTC_DATA_ATTR static int64_t  g_lastSlot     = 0;
 RTC_DATA_ATTR static int      g_lastShownMin = -1;   // -2 = dashes on screen
-// The date on the glass (7.5" face only), packed month*1000 + day*10 +
+// The date on the glass, packed month*1000 + day*10 +
 // weekday (0 = Sunday); -1 = none or dashes.
 RTC_DATA_ATTR static int      g_lastShownDate = -1;
-// The weather on the glass (7.5" only), packed so that anything that
+// The weather on the glass, packed so that anything that
 // changes the picture changes the number:
 //   bit 0      1 = the "Feels like" label is shown
 //   bit 1      unit letter: 0 = F, 1 = C
@@ -201,12 +200,10 @@ RTC_DATA_ATTR static int      g_lastShownDate = -1;
 // the time is unknown.
 static const int WX_BLANK = -1;
 RTC_DATA_ATTR static int      g_lastShownWx  = WX_BLANK;
-#if MARTEN_PANEL == 75
 // The forecast as last read from Stra2us, kept through sleep so that a
 // failed sync does not blank it; its age and coverage do, in time.
 RTC_DATA_ATTR static char     g_wx[512]      = "";
 RTC_DATA_ATTR static int      g_wxStatus     = WX_NONE;   // of the last look-up
-#endif
 RTC_DATA_ATTR static bool     g_baseValid    = false;
 RTC_DATA_ATTR static long     g_lastFullBucket = -1;  // see show()
 RTC_DATA_ATTR static uint32_t g_updates      = 0;
@@ -532,14 +529,16 @@ static long panelPartial() {
 #endif  // MARTEN_PANEL
 
 // ------------------------------------------------------------- drawing --
-// The 2.9" geometry is a COPY of fisher's. Keep in step.
+// The 2.9" geometry and face are a COPY of fisher's (fisher.cpp has the
+// reasoning: digits 98 px tall over a 28 px strip, the time in Hack Bold,
+// segments kept only for the dashes). Keep in step.
 
 #if MARTEN_PANEL == 29
 static const int LW = 296, LH = 128;
-static const int DIGIT_W = 65, DIGIT_H = 128, DIGIT_T = 16, SEG_GAP = 2;
+static const int DIGIT_W = 65, DIGIT_H = 98, DIGIT_T = 16, SEG_GAP = 2;
 static const int DIGIT_Y = 0;
 static const int DIGIT_X[4] = { 0, 71, 160, 231 };
-static const int COLON_X = 148, COLON_DY = 26, COLON_HALF = 6;
+static const int COLON_X = 148, COLON_DY = 20, COLON_HALF = 6;
 
 static inline void px(int lx, int ly) {
     if (lx < 0 || lx >= LW || ly < 0 || ly >= LH) return;
@@ -708,6 +707,78 @@ static void drawBand(int date, int wx) {
         drawIcon((wx >> 2) & 15, leftEnd + (rightStart - leftEnd - ICON75_SIZE) / 2, ICON_Y);
 }
 
+#else
+// ---- 2.9": the strip under the time. A copy of fisher's; see the
+// comments on drawStrip there. ----
+
+static const Glyph29* findGlyph(const Font29& f, char c) {
+    for (int i = 0; i < f.count; i++) if (f.glyphs[i].c == c) return &f.glyphs[i];
+    return nullptr;
+}
+
+static int textWidth(const Font29& f, const char* s) {
+    int w = 0;
+    for (; *s; s++) { const Glyph29* g = findGlyph(f, *s); if (g) w += g->adv; }
+    return w;
+}
+
+static void drawText(const Font29& f, int x, int baseline, const char* s) {
+    for (; *s; s++) {
+        const Glyph29* g = findGlyph(f, *s);
+        if (!g) continue;
+        const uint8_t* row = f.bits + g->at;
+        const int rowBytes = (g->w + 7) / 8;
+        for (int y = 0; y < g->h; y++, row += rowBytes)
+            for (int gx = 0; gx < g->w; gx++)
+                if (row[gx / 8] & (0x80 >> (gx & 7)))
+                    px(x + g->xoff + gx, baseline + g->yoff + y);
+        x += g->adv;
+    }
+}
+
+static void drawIcon(int id, int x, int y) {
+    if (id <= 0 || id >= (int)(sizeof(ICON29) / sizeof(ICON29[0]))) return;
+    const uint8_t* row = ICON29[id];
+    for (int iy = 0; iy < ICON29_SIZE; iy++, row += ICON29_ROW_BYTES)
+        for (int ix = 0; ix < ICON29_SIZE; ix++)
+            if (row[ix / 8] & (0x80 >> (ix & 7))) px(x + ix, y + iy);
+}
+
+// One digit of the time, in its cell; each glyph's xoff centres its ink.
+static void drawDigit(int slot, int d) {
+    const char s[2] = { (char)('0' + d), '\0' };
+    drawText(FONT29_TIME, DIGIT_X[slot], DIGIT_Y + TIME29_BASE, s);
+}
+
+// "THU 12-31" from the left edge; from the right edge the unit letter,
+// before it the temperature and degree sign, and the picture just left
+// of that if it clears the date. `date` and `wx` are packed as
+// g_lastShownDate and g_lastShownWx; `date` must not be negative.
+static const int STRIP_BASE = 126, STRIP_EDGE = 2, STRIP_ICON_Y = 102, STRIP_ICON_GAP = 6;
+static void drawStrip(int date, int wx) {
+    static const char* const DOW[7] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
+    char left[12];
+    snprintf(left, sizeof(left), "%s %02d-%02d", DOW[date % 10 % 7],
+             date / 1000, (date / 10) % 100);
+    drawText(FONT29_TEXT, STRIP_EDGE, STRIP_BASE, left);
+    int leftEnd = STRIP_EDGE + textWidth(FONT29_TEXT, left);
+
+    bool have = wx >= 0 && (wx >> 6) != 0;
+    char num[8] = "--";
+    if (have) snprintf(num, sizeof(num), "%d", (wx >> 6) - 200);
+    strlcat(num, "\x7f", sizeof(num));
+    const char* unit = (wx >= 0 && ((wx >> 1) & 1)) ? "C" : "F";
+    int x = LW - STRIP_EDGE - textWidth(FONT29_UNIT, unit);
+    drawText(FONT29_UNIT, x, STRIP_BASE, unit);
+    x -= textWidth(FONT29_TEXT, num);
+    drawText(FONT29_TEXT, x, STRIP_BASE, num);
+
+    int iconX = x - STRIP_ICON_GAP - ICON29_SIZE;
+    if (have && iconX >= leftEnd + STRIP_ICON_GAP)
+        drawIcon((wx >> 2) & 15, iconX, STRIP_ICON_Y);
+}
+#endif
+
 // What the band should say about the weather when the display reads
 // `shown` (UTC), packed as g_lastShownWx. Anything short of a forecast we
 // are sure is for that hour gives dashes.
@@ -722,23 +793,30 @@ static int wxFor(time_t shown) {
     if (st != WX_OK || temp < -199 || temp > 999) return unit;
     return ((((temp + 200) << 4) | (int)icon) << 2) | unit | (g_wxFeels ? 1 : 0);
 }
-#endif
 
 // Everything on the glass, from the three values that are remembered
 // across sleep: `key` as g_lastShownMin (negative = dashes), `date` as
-// g_lastShownDate, `wx` as g_lastShownWx. The 2.9" face shows the time
-// only.
+// g_lastShownDate, `wx` as g_lastShownWx.
 static void drawFace(int key, int date, int wx) {
-    drawTime(key < 0 ? -1 : key / 60, key < 0 ? 0 : key % 60);
 #if MARTEN_PANEL == 75
+    drawTime(key < 0 ? -1 : key / 60, key < 0 ? 0 : key % 60);
     drawBand(date, wx);
 #else
-    (void)date; (void)wx;
+    // Dashes are segments and stand alone: with no trusted time there is
+    // no trusted date, nor any way to pick the forecast's hour.
+    if (key < 0 || date < 0) { drawTime(-1, 0); return; }
+    memset(fb, 0xFF, sizeof(fb));
+    drawDigit(0, key / 60 / 10);
+    drawDigit(1, key / 60 % 10);
+    drawDigit(2, key % 60 / 10);
+    drawDigit(3, key % 60 % 10);
+    drawColon();
+    drawStrip(date, wx);
 #endif
 }
 
 // `date` and `wx` (packed as g_lastShownDate and g_lastShownWx) are what
-// the 7.5" face prints under the time; -1 and WX_BLANK with dashes.
+// the face prints under the time; -1 and WX_BLANK with dashes.
 static void show(int hh, int mm, long bucket = -1, int date = -1, int wx = WX_BLANK) {
     int key = (hh < 0) ? -2 : hh * 60 + mm;
     if (key == g_lastShownMin && date == g_lastShownDate && wx == g_lastShownWx) return;
@@ -928,7 +1006,6 @@ static void s2Sync() {
     strlcpy(readErr, g_s2.lastError(), sizeof(readErr));
     if (ok) rememberRate();
 
-#if MARTEN_PANEL == 75
     // The forecast. Found: keep it. Definitely not there: drop what we
     // held. No trustworthy answer: keep what we held; its own age decides
     // how long it stays on the glass. Read into a spare buffer so a failed
@@ -946,18 +1023,15 @@ static void s2Sync() {
         const char* c = strchr(g_wx, ',');
         if (c) snprintf(wxAge, sizeof(wxAge), "%ld", (long)(time(nullptr) - atoll(c + 1)));
     }
-#endif
 
     // sync_ms is how long the radio was up for the PREVIOUS sync (this
     // one is not over yet): the number that turns sync_interval_s into
     // a battery cost. wakes counts deep-sleep wakes since the last reset.
     char wxField[48] = "";
-#if MARTEN_PANEL == 75
     // wx: ok / none / bad / old / nohour, as the face would treat the
     // forecast right now; wx_age: seconds since the job collected it.
     snprintf(wxField, sizeof(wxField), " wx=%s wx_age=%s",
              wxStatusName((WxStatus)g_wxStatus), wxAge);
-#endif
     char vbatField[16] = "";
     if (HAVE_VBAT) snprintf(vbatField, sizeof(vbatField), " vbat=%.2f", g_vbat);
     char hb[640];
@@ -1348,10 +1422,7 @@ void setup() {
                 time_t local = shown + localOffset(shown);
                 struct tm t;
                 gmtime_r(&local, &t);
-                int wx = WX_BLANK;
-#if MARTEN_PANEL == 75
-                wx = wxFor(shown);
-#endif
+                int wx = wxFor(shown);
                 show(t.tm_hour, t.tm_min, (long)(local / g_fullRefreshS),
                      (t.tm_mon + 1) * 1000 + t.tm_mday * 10 + t.tm_wday, wx);
             } else {
