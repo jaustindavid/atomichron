@@ -33,3 +33,4 @@ jobs/wx/config.json
 
 # Third-party font files the generators read (see gen_face29.py)
 fw/marten/fonts/
+mech/case29/out/
