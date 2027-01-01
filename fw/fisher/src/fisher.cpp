@@ -1,7 +1,8 @@
 // atomichron "fisher" — battery e-paper clock on a Photon 2.
 //
 // One Waveshare 2.9" module (296x128, SSD1680 "V2" panel) in landscape,
-// showing HH:MM. Deliberately the simplest thing that can work: one board,
+// showing HH:MM, with a strip under it for the day, the date and the
+// forecast for the coming hour (see drawStrip). Deliberately the simplest thing that can work: one board,
 // one panel, no second microcontroller.
 //
 // Wiring (same as proto/digit, all on the 3V3/GND side of the Photon 2):
@@ -51,6 +52,8 @@
 
 #include "Particle.h"
 #include <time.h>
+#include "face29.h"     // letters and weather pictures for the strip
+#include "wx.h"         // reading the forecast (docs/wx-job-spec.md)
 
 // creds.h is one clock's device header (devices/<device>.h), copied in by
 // the Makefile. It carries the Stra2us secret and is never committed. A
@@ -97,6 +100,16 @@ static long g_bootAwakeS    = 120;      // boot_awake_s: reflash window after a 
 static long g_rotation      = 0;
 // full_refresh_s: how often the flashing full refresh runs; see show().
 static long g_fullRefreshS  = 3600;
+// The forecast strip; same keys and meanings as the 7.5" marten clock.
+// wx_lead_s: show the forecast for the hour containing (shown time + this).
+// wx_max_age_s: a forecast collected longer ago than this is not shown.
+// wx_feels_like: 1 shows the feels-like temperature, 0 the air temperature
+// (this face has no room for the "Feels like" label the 7.5" one prints).
+// temp_unit: 0 Fahrenheit, 1 Celsius.
+static long g_wxLeadS       = 1800;
+static long g_wxMaxAgeS     = 43200;
+static long g_wxFeels       = 1;
+static long g_tempUnit      = 0;
 
 // The limits are a safety net, not policy: they keep a typo on the server
 // from doing something hard to recover from. In particular boot_awake_s
@@ -115,6 +128,10 @@ static const Tunable TUNABLES[] = {
     { "boot_awake_s",     &g_bootAwakeS,    120,       30,   3600 },
     { "display_rotation", &g_rotation,      0,         0,    1 },
     { "full_refresh_s",   &g_fullRefreshS,  3600,      300,  86400 },
+    { "wx_lead_s",        &g_wxLeadS,       1800,      0,    21600 },
+    { "wx_max_age_s",     &g_wxMaxAgeS,     43200,     3600, 172800 },
+    { "wx_feels_like",    &g_wxFeels,       1,         0,    1 },
+    { "temp_unit",        &g_tempUnit,      0,         0,    1 },
 };
 // How long the battery readout stays up after a boot before the time (or
 // --:--) replaces it.
@@ -310,15 +327,21 @@ static void vseg(int xc, int y0, int y1, int half) {
         for (int y = y0 + abs(dx); y <= y1 - abs(dx); y++) px(xc + dx, y);
 }
 
-// Layout on the 296x128 canvas with NO margin: four 65x128 digits that
+// Layout on the 296x128 canvas with NO margin: four 65-wide digits that
 // run to the edge of the active area, 6 px between the digits of a pair
 // and a 24-wide colon channel in the middle. The module has a wide white
 // physical border around the glass, which does the job a margin would.
-// (Earlier cuts: 56x104 with 8-12 px margins, then 64x122 with 2-3 px.)
-static const int DIGIT_W = 65, DIGIT_H = 128, DIGIT_T = 16;
-static const int DIGIT_Y = (LH - DIGIT_H) / 2;
+// (Earlier cuts: 56x104 with 8-12 px margins, then 64x122 with 2-3 px,
+// then 65x128 filling the glass.)
+//
+// The digits stop at 98 px so the bottom 28 px can carry the strip. They
+// gave up height and not width on purpose: the width and the 16 px stroke
+// are what make the time readable across a room, and a column at the side
+// would have cost both.
+static const int DIGIT_W = 65, DIGIT_H = 98, DIGIT_T = 16;
+static const int DIGIT_Y = 0;
 static const int DIGIT_X[4] = { 0, 71, 160, 231 };
-static const int COLON_X = 148;
+static const int COLON_X = 148, COLON_DY = 20;
 
 //                                 a b c d e f g  (bit 6 .. bit 0)
 static const uint8_t SEG[10] = {
@@ -345,7 +368,7 @@ static void drawGlyph(int slot, uint8_t s) {
 
 static void drawColon() {
     for (int k = -1; k <= 1; k += 2) {
-        int cy = LH / 2 + k * 26;
+        int cy = DIGIT_Y + DIGIT_H / 2 + k * COLON_DY;
         for (int dy = -6; dy <= 6; dy++)
             for (int dx = -6; dx <= 6; dx++) px(COLON_X + dx, cy + dy);
     }
@@ -363,11 +386,90 @@ static void drawVolts(float v) {
     drawGlyph(2, SEG[(cv / 10) % 10]);
     drawGlyph(3, SEG[cv % 10]);
     for (int dy = -6; dy <= 6; dy++)
-        for (int dx = -6; dx <= 6; dx++) px(COLON_X + dx, LH - 9 + dy);
+        for (int dx = -6; dx <= 6; dx++) px(COLON_X + dx, DIGIT_Y + DIGIT_H - 9 + dy);
 }
 
-// hh < 0 draws --:--
-static void drawTime(int hh, int mm) {
+// ---- the strip under the time ----
+
+static const Glyph29* findGlyph(const Font29& f, char c) {
+    for (int i = 0; i < f.count; i++) if (f.glyphs[i].c == c) return &f.glyphs[i];
+    return nullptr;
+}
+
+static int textWidth(const Font29& f, const char* s) {
+    int w = 0;
+    for (; *s; s++) { const Glyph29* g = findGlyph(f, *s); if (g) w += g->adv; }
+    return w;
+}
+
+// Left edge at x, letters standing on `baseline`. Characters the font
+// does not have are skipped.
+static void drawText(const Font29& f, int x, int baseline, const char* s) {
+    for (; *s; s++) {
+        const Glyph29* g = findGlyph(f, *s);
+        if (!g) continue;
+        const uint8_t* row = f.bits + g->at;
+        const int rowBytes = (g->w + 7) / 8;
+        for (int y = 0; y < g->h; y++, row += rowBytes)
+            for (int gx = 0; gx < g->w; gx++)
+                if (row[gx / 8] & (0x80 >> (gx & 7)))
+                    px(x + g->xoff + gx, baseline + g->yoff + y);
+        x += g->adv;
+    }
+}
+
+static void drawIcon(int id, int x, int y) {
+    if (id <= 0 || id >= (int)(sizeof(ICON29) / sizeof(ICON29[0]))) return;
+    const uint8_t* row = ICON29[id];
+    for (int iy = 0; iy < ICON29_SIZE; iy++, row += ICON29_ROW_BYTES)
+        for (int ix = 0; ix < ICON29_SIZE; ix++)
+            if (row[ix / 8] & (0x80 >> (ix & 7))) px(x + ix, y + iy);
+}
+
+// What the strip says about the weather is carried as one number, packed
+// the way the 7.5" marten face packs it, so that anything that changes
+// the picture changes the number:
+//   bit 0      1 = the number is the feels-like temperature (not drawn here)
+//   bit 1      unit letter: 0 = F, 1 = C
+//   bits 2-5   WxIcon
+//   bits 6+    temperature + 200, or 0 for dashes and no picture
+//
+// One line: "THU 12-31" from the left edge; from the right edge the unit
+// letter, and before it the temperature and degree sign; the picture just
+// left of the temperature. `date` is month*1000 + day*10 + weekday
+// (0 = Sunday). 0x7F is the font's degree sign. The sizes are checked in
+// gen_face29.py: the widest day and date, a picture and a three-character
+// temperature fit exactly with 6 px each side of the picture.
+static const int STRIP_BASE = 126, STRIP_EDGE = 2, STRIP_ICON_Y = 102, STRIP_ICON_GAP = 6;
+static void drawStrip(int date, int wx) {
+    static const char* const DOW[7] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
+    char left[12];
+    snprintf(left, sizeof(left), "%s %02d-%02d", DOW[date % 10 % 7],
+             date / 1000, (date / 10) % 100);
+    drawText(FONT29_TEXT, STRIP_EDGE, STRIP_BASE, left);
+    int leftEnd = STRIP_EDGE + textWidth(FONT29_TEXT, left);
+
+    bool have = (wx >> 6) != 0;
+    char num[8] = "--";
+    if (have) snprintf(num, sizeof(num), "%d", (wx >> 6) - 200);
+    strlcat(num, "\x7f", sizeof(num));
+    const char* unit = ((wx >> 1) & 1) ? "C" : "F";
+    int x = LW - STRIP_EDGE - textWidth(FONT29_UNIT, unit);
+    drawText(FONT29_UNIT, x, STRIP_BASE, unit);
+    x -= textWidth(FONT29_TEXT, num);
+    drawText(FONT29_TEXT, x, STRIP_BASE, num);
+
+    // The picture goes only if it clears the date: a four-character
+    // temperature (-100) is wide enough to crowd it out, and the number
+    // matters more than the picture.
+    int iconX = x - STRIP_ICON_GAP - ICON29_SIZE;
+    if (have && iconX >= leftEnd + STRIP_ICON_GAP)
+        drawIcon((wx >> 2) & 15, iconX, STRIP_ICON_Y);
+}
+
+// hh < 0 draws --:-- and no strip: with no trusted time there is no
+// trusted date, nor any way to pick the forecast's hour.
+static void drawTime(int hh, int mm, int date, int wx) {
     memset(fb, 0xFF, sizeof(fb));
     if (hh < 0) {
         for (int i = 0; i < 4; i++) drawGlyph(i, SEG_DASH);
@@ -376,6 +478,7 @@ static void drawTime(int hh, int mm) {
         drawGlyph(1, SEG[hh % 10]);
         drawGlyph(2, SEG[mm / 10]);
         drawGlyph(3, SEG[mm % 10]);
+        drawStrip(date, wx);
     }
     drawColon();
 }
@@ -415,6 +518,12 @@ static time_t g_lastSync    = 0;
 static time_t g_lastSyncTry = 0;        // when the last attempt STARTED, successful or not
 static time_t g_lastSlot    = 0;        // grid slot most recently drawn
 static int    g_lastShownMin = -1;      // -2 = dashes on screen
+static int    g_lastShownDate = -1;     // as drawStrip's `date`
+static int    g_lastShownWx  = -1;      // as drawStrip's `wx`
+// The forecast as last read from Stra2us. RAM survives ULP sleep, so a
+// failed sync does not blank it; its age and coverage do, in time.
+static char   g_wx[512]     = "";
+static int    g_wxStatus    = WX_NONE;  // of the last look-up
 static bool   g_baseValid   = false;    // a full refresh has laid the base
 static long   g_lastFullBucket = -1;    // see show()
 static bool   g_online      = true;
@@ -453,6 +562,21 @@ static void publishStatus() {
         "vbat=%.2f boot_vbat=%.2f drift_s=%ld updates=%lu refresh_ms=%ld s2=%s",
         readVbat(), g_bootVbat, g_lastDriftS, g_updates, g_lastRefreshMs,
         g_s2Status));
+}
+
+// What the strip should say about the weather when the display reads
+// `shown` (UTC), packed as drawStrip takes it. Anything short of a
+// forecast we are sure is for that hour gives dashes.
+static int wxFor(time_t shown) {
+    int temp = 0, rain = 0;
+    WxIcon icon = WXI_NONE;
+    WxStatus st = wxLookup(g_wx, (int64_t)Time.now(), (int64_t)shown,
+                           g_wxLeadS, g_wxMaxAgeS, g_wxFeels != 0, g_tempUnit != 0,
+                           &temp, &icon, &rain);
+    g_wxStatus = st;
+    int unit = g_tempUnit ? 2 : 0;
+    if (st != WX_OK || temp < -199 || temp > 999) return unit;
+    return ((((temp + 200) << 4) | (int)icon) << 2) | unit | (g_wxFeels ? 1 : 0);
 }
 
 #ifdef HAVE_STRA2US
@@ -524,22 +648,46 @@ static void s2Sync() {
     char readErr[48];
     strlcpy(readErr, g_s2.lastError(), sizeof(readErr));
 
+    // The forecast. Found: keep it. Definitely not there: drop what we
+    // held. No trustworthy answer: keep what we held; its own age decides
+    // how long it stays on the glass. Read into a spare buffer so a failed
+    // read cannot damage the held copy. It does not count against `ok`:
+    // a clock with no weather is still a clock.
+    if (ok) {
+        static char fresh[sizeof(g_wx)];
+        r = g_s2.getOwnText("wx", fresh, sizeof(fresh));
+        if (r == Stra2us::FOUND)        memcpy(g_wx, fresh, sizeof(g_wx));
+        else if (r == Stra2us::NOT_SET) g_wx[0] = '\0';
+        else Log.warn("wx: read failed: %s", g_s2.lastError());
+    }
+    // For the status line. wx: ok / none / bad / old / nohour, as the face
+    // would treat the forecast right now; wx_age: seconds since the job
+    // collected it.
+    wxFor(Time.now());
+    char wxAge[16] = "-";
+    {
+        const char* c = strchr(g_wx, ',');
+        if (c) snprintf(wxAge, sizeof(wxAge), "%ld", (long)(Time.now() - atoll(c + 1)));
+    }
+
     // tz= is the offset in effect right now, DST included, so a wrong
     // setting is visible from the server side.
     // The settings in effect are echoed back (sync / redraw period,
     // offset, advance / rotation / awake) so the server-side view shows
     // what the clock is actually running with, not just what was asked.
-    char hb[400];
+    char hb[480];
     snprintf(hb, sizeof(hb),
         "up=%lu wall=%lu fw=fisher vbat=%.2f boot_vbat=%.2f rssi=%d "
         "tz=%.2f dst=%d drift_s=%ld updates=%lu refresh_ms=%ld cfg=%s "
-        "sync_s=%ld redraw_s=%ld offset_s=%ld advance_s=%ld rot=%ld awake_s=%ld full_s=%ld",
+        "sync_s=%ld redraw_s=%ld offset_s=%ld advance_s=%ld rot=%ld awake_s=%ld full_s=%ld "
+        "wx=%s wx_age=%s",
         (unsigned long)System.uptime(), (unsigned long)Time.now(),
         readVbat(), g_bootVbat, (int)WiFi.RSSI(),
         localOffset(Time.now()) / 3600.0f, g_dstRule,
         g_lastDriftS, g_updates, g_lastRefreshMs, ok ? "ok" : "stale",
         g_syncIntervalS, g_redrawPeriodS, g_redrawOffsetS, g_timeAdvanceS,
-        g_rotation, g_bootAwakeS, g_fullRefreshS);
+        g_rotation, g_bootAwakeS, g_fullRefreshS,
+        wxStatusName((WxStatus)g_wxStatus), wxAge);
     int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb, HEARTBEAT_TTL_S);
 
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
@@ -583,10 +731,11 @@ static void doSync() {
     goOffline();
 }
 
-static void show(int hh, int mm, long bucket = -1) {
+// `date` and `wx` are what the strip prints, as drawStrip takes them.
+static void show(int hh, int mm, long bucket = -1, int date = -1, int wx = -1) {
     int key = (hh < 0) ? -2 : hh * 60 + mm;
-    if (key == g_lastShownMin) return;
-    drawTime(hh, mm);
+    if (key == g_lastShownMin && date == g_lastShownDate && wx == g_lastShownWx) return;
+    drawTime(hh, mm, date, wx);
     // Full refresh (the flashing kind) for the first image, for dashes,
     // when leaving dashes or the boot readout, and whenever the shown
     // time has crossed into a new full_refresh_s bucket since the last
@@ -601,6 +750,8 @@ static void show(int hh, int mm, long bucket = -1) {
     g_lastRefreshMs = full ? panelFull() : panelPartial();
     g_baseValid = true;
     g_lastShownMin = key;
+    g_lastShownDate = date;
+    g_lastShownWx = wx;
     g_updates++;
     Log.info("shown %02d:%02d %s refresh %ld ms", hh, mm,
              full ? "full" : "partial", g_lastRefreshMs);
@@ -716,7 +867,8 @@ void loop() {
             time_t local = shown + localOffset(shown);
             struct tm t;
             gmtime_r(&local, &t);
-            show(t.tm_hour, t.tm_min, (long)(local / g_fullRefreshS));
+            show(t.tm_hour, t.tm_min, (long)(local / g_fullRefreshS),
+                 (t.tm_mon + 1) * 1000 + t.tm_mday * 10 + t.tm_wday, wxFor(shown));
         } else {
             show(-1, 0);
         }

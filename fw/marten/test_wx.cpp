@@ -2,7 +2,7 @@
 //   c++ -std=c++11 -Wall -Wextra -o /tmp/test_wx fw/marten/test_wx.cpp && /tmp/test_wx
 #include <stdio.h>
 #include <string>
-#include "wx.h"
+#include "../fisher/src/wx.h"
 
 static int g_fail = 0;
 #define CHECK(cond) do { if (!(cond)) { printf("FAIL line %d: %s\n", __LINE__, #cond); g_fail++; } } while (0)

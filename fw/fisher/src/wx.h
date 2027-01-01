@@ -2,7 +2,9 @@
 // Stra2us. Format and rules: docs/wx-job-spec.md, version 1.
 //
 // Plain C++ with no Arduino in it, so the same file is compiled into the
-// firmware and into the host test (fw/marten/test_wx.cpp).
+// firmware and into the host test (fw/marten/test_wx.cpp). It lives in
+// fw/fisher/src with the other files both clock families share; the
+// Makefile copies it into the marten sketch.
 //
 //   1,<collected>,<start>,<temp>:<feels>:<icon>:<rain>,... one per hour
 //
