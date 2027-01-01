@@ -449,9 +449,10 @@ static void drawIcon(int id, int x, int y) {
 // One line: "THU 12-31" from the left edge; from the right edge the unit
 // letter, and before it the temperature and degree sign; the picture just
 // left of the temperature. `date` is month*1000 + day*10 + weekday
-// (0 = Sunday). 0x7F is the font's degree sign. The sizes are checked in
-// gen_face29.py: the widest day and date, a picture and a three-character
-// temperature fit exactly with 6 px each side of the picture.
+// (0 = Sunday). 0x7F is the font's degree sign. The letters are Hack
+// Bold, like the time, at the largest size gen_face29.py finds that fits
+// the widest day and date, a picture and a three-character temperature
+// with at least 6 px each side of the picture.
 static const int STRIP_BASE = 126, STRIP_EDGE = 2, STRIP_ICON_Y = 102, STRIP_ICON_GAP = 6;
 static void drawStrip(int date, int wx) {
     static const char* const DOW[7] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
