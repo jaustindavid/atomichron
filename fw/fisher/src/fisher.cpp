@@ -335,9 +335,17 @@ static void vseg(int xc, int y0, int y1, int half) {
 // then 65x128 filling the glass.)
 //
 // The digits stop at 98 px so the bottom 28 px can carry the strip. They
-// gave up height and not width on purpose: the width and the 16 px stroke
-// are what make the time readable across a room, and a column at the side
-// would have cost both.
+// gave up height and not width on purpose: a column at the side would
+// have made every digit narrower.
+//
+// The time itself is no longer drawn from these segments but set in Hack
+// Bold (drawDigit, below), one digit per 65 px cell at the same DIGIT_X.
+// Real numerals are easier to tell apart than segment shapes: the 1 sits
+// in the middle of its cell, 4 and 7 have diagonals, 0 carries a mark. At
+// this cell width Hack is 80 px tall, so it stands centred in the 98.
+// Narrower display faces (Oswald, Bebas Neue, Anton) fill the height with
+// heavier strokes; Hack was chosen for its shapes. The segments remain
+// for what has no numeral: the --:-- dashes, "bAtt" and the boot readout.
 static const int DIGIT_W = 65, DIGIT_H = 98, DIGIT_T = 16;
 static const int DIGIT_Y = 0;
 static const int DIGIT_X[4] = { 0, 71, 160, 231 };
@@ -467,6 +475,14 @@ static void drawStrip(int date, int wx) {
         drawIcon((wx >> 2) & 15, iconX, STRIP_ICON_Y);
 }
 
+// One digit of the time, in its cell. The bitmaps are a full cell wide
+// (the font's own side bearings included), so they go at the cell's left
+// edge.
+static void drawDigit(int slot, int d) {
+    const char s[2] = { (char)('0' + d), '\0' };
+    drawText(FONT29_TIME, DIGIT_X[slot], DIGIT_Y + (DIGIT_H + TIME29_H) / 2, s);
+}
+
 // hh < 0 draws --:-- and no strip: with no trusted time there is no
 // trusted date, nor any way to pick the forecast's hour.
 static void drawTime(int hh, int mm, int date, int wx) {
@@ -474,10 +490,10 @@ static void drawTime(int hh, int mm, int date, int wx) {
     if (hh < 0) {
         for (int i = 0; i < 4; i++) drawGlyph(i, SEG_DASH);
     } else {
-        drawGlyph(0, SEG[hh / 10]);
-        drawGlyph(1, SEG[hh % 10]);
-        drawGlyph(2, SEG[mm / 10]);
-        drawGlyph(3, SEG[mm % 10]);
+        drawDigit(0, hh / 10);
+        drawDigit(1, hh % 10);
+        drawDigit(2, mm / 10);
+        drawDigit(3, mm % 10);
         drawStrip(date, wx);
     }
     drawColon();

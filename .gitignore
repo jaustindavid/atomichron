@@ -30,3 +30,6 @@ __pycache__/
 
 # The weather job's configuration holds its Stra2us secret.
 jobs/wx/config.json
+
+# Third-party font files the generators read (see gen_face29.py)
+fw/marten/fonts/
