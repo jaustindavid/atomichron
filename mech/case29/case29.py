@@ -81,6 +81,7 @@ LEAN = 15.0                   # degrees back from upright
 WALL = 3.2
 BACK = 1.6                    # the tub's back wall
 CORNER_R = 3.0
+CHAMFER = 1.0                 # on every sharp outside edge, measured along each face
 FACE_T = 1.6                  # bezel in front of the glass
 POCKET_D = MOD_STACK + 0.2
 POCKET_CLR = 0.3              # round the board
@@ -190,6 +191,56 @@ def heel():
     return m ^ outline(-2 * H, 0.001)      # same rounded top corners as the box
 
 
+def halfspace(n, d):
+    """Everything with n . p <= d (case frame), as a very large block."""
+    n = np.asarray(n, float)
+    n /= np.linalg.norm(n)
+    a = np.cross(n, (1.0, 0.0, 0.0) if abs(n[0]) < 0.9 else (0.0, 1.0, 0.0))
+    a /= np.linalg.norm(a)
+    b = np.cross(n, a)                      # a x b = n, so this is a rotation
+    big = box(-400, -400, -800, 400, 400, 0)
+    return big.transform(np.column_stack([a, b, n, n * d]))
+
+
+_CHAMFERS = None
+
+
+def chamfers():
+    """What is left of space after a chamfer on every sharp outside edge.
+
+    The outside of the assembled clock is convex: a prism along z (the
+    outline, with its two rounded top corners) cut off by three planes,
+    the front, the upright back and the desk. Every sharp edge is where
+    two of those faces meet, and a chamfer there is one more cut, square
+    to the bisector of the two faces. The rounded corners count as a run
+    of narrow faces, so the front and back edges are chamfered round
+    them too; the fillets themselves are left alone.
+    """
+    global _CHAMFERS
+    if _CHAMFERS is not None:
+        return _CHAMFERS
+    left, right, top = ((-1, 0, 0), 0.0), ((1, 0, 0), W), ((0, 1, 0), H)
+    front = ((0, 0, 1), ZF)
+    desk = ((0, -COS, -SIN), 0.0)           # through the box's bottom rear edge
+    back = ((0, SIN, -COS), H * SIN)        # through its top rear edge
+    sides = [left, right, top]
+    for k in range(12):                     # tangent planes round each fillet
+        a = math.radians((k + 0.5) * 90 / 12)
+        for sx, cx in ((1, W - CORNER_R), (-1, CORNER_R)):
+            n = (sx * math.sin(a), math.cos(a), 0)
+            sides.append((n, n[0] * cx + n[1] * (H - CORNER_R) + CORNER_R))
+    pairs = [(sd, cap) for sd in sides for cap in (front, back)]
+    pairs += [(desk, other) for other in (left, right, back, front)]
+    m = box(-300, -300, -300, 300, 300, 300)
+    for (n1, d1), (n2, d2) in pairs:
+        n1, n2 = np.asarray(n1, float), np.asarray(n2, float)
+        length = np.linalg.norm(n1 + n2)
+        half = math.acos(max(-1.0, min(1.0, float(n1 @ n2)))) / 2   # half the angle between normals
+        m ^= halfspace(n1 + n2, (d1 + d2) / length - CHAMFER * math.sin(half))
+    _CHAMFERS = m
+    return m
+
+
 def screws():
     return [(SCREW_X, SCREW_Y), (W - SCREW_X, SCREW_Y),
             (SCREW_X, H - SCREW_Y), (W - SCREW_X, H - SCREW_Y)]
@@ -259,7 +310,7 @@ def make_tub():
 
     for x, y in screws():
         m -= cyl(x, y, DT - SCREW_PILOT_DEPTH, DT + 1, SCREW_PILOT_D)
-    return m
+    return m ^ chamfers()
 
 
 def make_bezel():
@@ -276,7 +327,7 @@ def make_bezel():
     m -= bevel.translate(((x0 + x1) / 2, (y0 + y1) / 2, ZF - BEVEL + 0.001))
     for x, y in screws():
         m -= cyl(x, y, DT - 1, ZF + 1, SCREW_CLEAR_D)
-    return m + base(DT, ZF)
+    return (m + base(DT, ZF)) ^ chamfers()
 
 
 def make_clamp():
@@ -378,7 +429,15 @@ def main():
         ("board rests on the bottom wall", solid_at(tub, W / 2, PCB_Y0 + 0.7, DT - 0.1)),
         ("board rests on the top wall", solid_at(tub, W / 2, PCB_Y1 - 0.7, DT - 0.1)),
         ("bezel screw pilot", not solid_at(tub, SCREW_X, SCREW_Y, DT - 5)),
-        ("base under the front", solid_at(bezel, W / 2, -ZF * TAN + 1.0, ZF - 0.5)),
+        ("base under the front", solid_at(bezel, W / 2, -ZF * TAN + 2.0, ZF - 1.5)),
+        ("chamfer on the front top edge", not solid_at(bezel, W / 2, H - 0.2, ZF - 0.2)),
+        ("chamfer on the rear desk edge", not solid_at(tub, *sp(W / 2, 0.2, 0.2))),
+        ("chamfer on the front left edge", not solid_at(bezel, 0.2, H / 2, ZF - 0.2)),
+        ("chamfer round the front of a fillet", not solid_at(
+            bezel, W - CORNER_R + (CORNER_R - 0.25) * 0.7071, H - CORNER_R + (CORNER_R - 0.25) * 0.7071, ZF - 0.2)),
+        ("fillet itself untouched", solid_at(
+            bezel, W - CORNER_R + (CORNER_R - 0.25) * 0.7071, H - CORNER_R + (CORNER_R - 0.25) * 0.7071, ZF - 2.5)),
+        ("no chamfer at the bezel seam", solid_at(tub, 0.2, H / 2, DT - 0.2)),
         ("no base under the box's back edge", not solid_at(tub, W / 2, -0.5, 0.5)),
         ("window is open", not solid_at(bezel, (x0 + x1) / 2, (y0 + y1) / 2, ZF - 0.5)),
         ("face over the glass edge", solid_at(bezel, x0 - 1.5, (y0 + y1) / 2, ZF - 0.5)),
