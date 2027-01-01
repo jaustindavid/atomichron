@@ -7,7 +7,8 @@ Three printed parts, none needing supports:
   body   printed front down. Its flat front backs the glass; its open rear
          holds two cell bays each side, the charger, and free space in the
          middle for the driver board and the ESP32.
-  cover  printed back down. Slips over a step round the rear of the body.
+  cover  printed back down. Slips over a step round the rear of the body
+         and is held by four countersunk M3 screws into the corner posts.
 
 Why a separate body: the glass is 1.2 mm thick and must never carry a
 spring or a cell, and the cells should stay put when the cover comes off.
@@ -74,6 +75,15 @@ SCREW_IN = 4.5                # corner screws, from each outer edge
 SCREW_CLEAR_D = 3.4           # through the bezel
 SCREW_PILOT_D = 2.8           # into the body; M3 cuts its own thread
 SCREW_PILOT_DEPTH = 12.0
+
+# Cover screws: countersunk ("flat head") M3, into the rear of the same
+# corner posts. The push fit alone did not grip on the first PETG print.
+# The rear pilot stops short of the front one, so the two screws in a post
+# can never meet. A body printed before these holes existed can be
+# drilled 2.5 mm through the cover's holes instead of being reprinted.
+COVER_PILOT_DEPTH = 7.0       # from the rear of the post; suits M3 x 6 or x 8
+CSK_HEAD_D = 6.2              # M3 flat head is 6.0 across
+CSK_DEPTH = (CSK_HEAD_D - SCREW_CLEAR_D) / 2   # 90 degree head
 
 STEP = 1.75                   # body steps in by this at the rear
 STEP_DEPTH = 5.2
@@ -253,6 +263,7 @@ def make_body():
 
     for x, y in corners():
         m -= cyl(x, y, -1, SCREW_PILOT_DEPTH, SCREW_PILOT_D)
+        m -= cyl(x, y, D - COVER_PILOT_DEPTH, D + 1, SCREW_PILOT_D)
     return m ^ outline(0, D)
 
 
@@ -261,7 +272,7 @@ def make_cover():
     m += box(0, 0, D - SKIRT_D, W, H, D) \
         - box(SKIRT_T, SKIRT_T, D - SKIRT_D - 1, W - SKIRT_T, H - SKIRT_T, D + 0.01)
     # Opening so the wall screw reaches the hanging block in the body.
-    # (The clock hangs from the body, never from this push-fit cover.)
+    # (The clock hangs from the body, never from the cover.)
     cx = W / 2
     hy0 = H - WALL - HANG_H
     m -= box(cx - 6.5, hy0 - 14, D - 0.01, cx + 6.5, hy0 + 11.5, D + COVER_T + 1)
@@ -272,6 +283,15 @@ def make_cover():
     # Disconnect lead.
     m -= box(PIGTAIL_X - PIGTAIL_W / 2, -1, D - SKIRT_D - 1,
              PIGTAIL_X + PIGTAIL_W / 2, SKIRT_T + 0.01, D)
+    # Corner screws. The cone opens towards the print bed, so it needs no
+    # support; only a thin ring is left under the head, which is why the
+    # head bears on the cone and not on that ring.
+    top = D + COVER_T
+    for x, y in corners():
+        m -= cyl(x, y, D - 1, top + 1, SCREW_CLEAR_D)
+        m -= Manifold.cylinder(CSK_DEPTH + 1, SCREW_CLEAR_D / 2,
+                               CSK_HEAD_D / 2 + 1, 48) \
+            .translate((x, y, top - CSK_DEPTH))
     return m ^ outline(D - SKIRT_D, D + COVER_T)
 
 
