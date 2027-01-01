@@ -5,8 +5,11 @@ weather pictures for the strip under them, on the 2.9" (296 x 128) face.
 The time is set in Hack Bold (https://github.com/source-foundry/Hack,
 MIT and Bitstream Vera licences), chosen over seven-segment shapes and
 over narrower display faces for its open, unmistakable numerals: a 1
-with a foot and a flag, a 0 with a mark inside. It is as large as fits a
-65 px digit cell, which makes it 80 px tall. The font file is not kept in
+with a foot and a flag, a 0 with a mark inside. It is as large as its
+ink fits a 65 x 98 px digit cell, about 92 px tall. (The first cut fitted
+the font's advance width, blank side bearings included, and came out at
+80 px.) Each digit is cropped to its ink and centred in the cell, so the
+digits are not on the font's own spacing. The font file is not kept in
 this repository; put Hack-Bold.ttf in fw/marten/fonts/ (git-ignored):
   https://github.com/source-foundry/Hack/raw/master/build/ttf/Hack-Bold.ttf
 
@@ -23,17 +26,17 @@ Run:  mech/.venv/bin/python fw/marten/gen_face29.py [preview.png]
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
 import gen_font75 as gf
 import gen_icons75 as gi
 
 ICON = 24
 HACK = Path(__file__).parent / "fonts/Hack-Bold.ttf"
-TIME_SIZE, TIME_CELL = 108, 65      # the largest size whose digits fit the cell
+TIME_CELL_W, TIME_CELL_H = 65, 98   # fisher.cpp's DIGIT_W and DIGIT_H
+TIME_SIDE = 1                       # clear pixels kept each side of the widest digit
 FONTS = [
     # name, pixel size, characters
-    ("FONT29_TIME", TIME_SIZE, "0123456789"),
     ("FONT29_TEXT", 28, "0123456789-ADEFHIMNORSTUW " + gf.DEGREE),   # cap height 20 px
     ("FONT29_UNIT", 16, "FC"),
 ]
@@ -47,6 +50,50 @@ def icon_bits(name):
     gi.SIZE = ICON
     gi.K = gi.SS * ICON / gi.UNITS
     return gi.draw(name)
+
+
+def ink_glyph(font, ch):
+    """One digit cropped to its ink, as gen_font75.glyph returns it but
+    with xoff/yoff/w/h describing the ink box relative to the pen."""
+    ox, oy = 200, 400
+    img = Image.new("L", (600, 600), 0)
+    ImageDraw.Draw(img).text((ox, oy), ch, font=font, fill=255, anchor="ls")
+    img = img.point(lambda v: 255 if v >= 128 else 0)
+    x0, y0, x1, y1 = img.getbbox()
+    px = img.load()
+    rows = []
+    for y in range(y0, y1):
+        for xb in range(x0, x1, 8):
+            byte = 0
+            for bit in range(8):
+                if xb + bit < x1 and px[xb + bit, y]:
+                    byte |= 0x80 >> bit
+            rows.append(byte)
+    return dict(c=ch, w=x1 - x0, h=y1 - y0, xoff=x0 - ox, yoff=y0 - oy, adv=0, bits=rows)
+
+
+def time_glyphs():
+    """The digits at the largest size whose ink fits the cell. Each comes
+    back with xoff centring it in the cell and yoff relative to a common
+    baseline; also returns that baseline's distance below the cell's top."""
+    best = None
+    for size in range(60, 260):
+        font = ImageFont.truetype(str(HACK), size)
+        glyphs = [ink_glyph(font, ch) for ch in "0123456789"]
+        top = min(g["yoff"] for g in glyphs)
+        bottom = max(g["yoff"] + g["h"] for g in glyphs)
+        if bottom - top > TIME_CELL_H or \
+                max(g["w"] for g in glyphs) > TIME_CELL_W - 2 * TIME_SIDE:
+            break
+        best = (size, glyphs, top, bottom)
+    size, glyphs, top, bottom = best
+    for g in glyphs:
+        g["xoff"] = (TIME_CELL_W - g["w"]) // 2
+        g["adv"] = TIME_CELL_W
+    base = (TIME_CELL_H - (bottom - top)) // 2 - top
+    print(f"time digits: Hack Bold {size} px, {-top} px above the baseline, "
+          f"widest {max(g['w'] for g in glyphs)} px, baseline at {base}")
+    return glyphs, base
 
 
 def main():
@@ -67,14 +114,15 @@ def main():
            "struct Font29 { const Glyph29* glyphs; int count; const uint8_t* bits; };",
            ""]
     adv = {}
-    for name, size, chars in FONTS:
-        is_time = name == "FONT29_TIME"
-        font = ImageFont.truetype(str(HACK if is_time else gf.TTF), size)
-        glyphs = [gf.glyph(font, ch) for ch in chars]
-        if is_time:
-            assert max(g["w"] for g in glyphs) <= TIME_CELL, "digits wider than their cell"
-            out.append("// Height of the tallest digit above the baseline.")
-            out.append("static const int TIME29_H = %d;" % max(-g["yoff"] for g in glyphs))
+    tglyphs, tbase = time_glyphs()
+    out += ["// Baseline of the time's digits, measured down from the top of the",
+            "// digit cell. Each digit's xoff centres its ink in a %d px cell." % TIME_CELL_W,
+            "static const int TIME29_BASE = %d;" % tbase]
+    for name, size, chars in [("FONT29_TIME", None, "0123456789")] + FONTS:
+        if size is None:
+            glyphs = tglyphs
+        else:
+            glyphs = [gf.glyph(ImageFont.truetype(str(gf.TTF), size), ch) for ch in chars]
         bits, table = [], []
         for g in glyphs:
             assert g["w"] < 256 and g["h"] < 256 and g["adv"] < 256

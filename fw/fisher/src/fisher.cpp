@@ -341,10 +341,14 @@ static void vseg(int xc, int y0, int y1, int half) {
 // The time itself is no longer drawn from these segments but set in Hack
 // Bold (drawDigit, below), one digit per 65 px cell at the same DIGIT_X.
 // Real numerals are easier to tell apart than segment shapes: the 1 sits
-// in the middle of its cell, 4 and 7 have diagonals, 0 carries a mark. At
-// this cell width Hack is 80 px tall, so it stands centred in the 98.
-// Narrower display faces (Oswald, Bebas Neue, Anton) fill the height with
-// heavier strokes; Hack was chosen for its shapes. The segments remain
+// in the middle of its cell, 4 and 7 have diagonals, 0 carries a mark.
+// The digits are as large as their ink fits the cell, about 92 px tall
+// with an 18 px stroke, each centred in its cell (gen_face29.py). That
+// leaves only about 8 px between the digits of a pair; if that reads as
+// crowded, TIME_SIDE in the generator trades size for air. Narrower
+// display faces (Oswald, Barlow Semi Condensed) and other legibility
+// faces (B612, Atkinson Hyperlegible) were tried; Hack was chosen for its
+// shapes. The segments remain
 // for what has no numeral: the --:-- dashes, "bAtt" and the boot readout.
 static const int DIGIT_W = 65, DIGIT_H = 98, DIGIT_T = 16;
 static const int DIGIT_Y = 0;
@@ -475,12 +479,11 @@ static void drawStrip(int date, int wx) {
         drawIcon((wx >> 2) & 15, iconX, STRIP_ICON_Y);
 }
 
-// One digit of the time, in its cell. The bitmaps are a full cell wide
-// (the font's own side bearings included), so they go at the cell's left
-// edge.
+// One digit of the time, in its cell. Each glyph's xoff already centres
+// its ink in the cell, so the pen goes at the cell's left edge.
 static void drawDigit(int slot, int d) {
     const char s[2] = { (char)('0' + d), '\0' };
-    drawText(FONT29_TIME, DIGIT_X[slot], DIGIT_Y + (DIGIT_H + TIME29_H) / 2, s);
+    drawText(FONT29_TIME, DIGIT_X[slot], DIGIT_Y + TIME29_BASE, s);
 }
 
 // hh < 0 draws --:-- and no strip: with no trusted time there is no
