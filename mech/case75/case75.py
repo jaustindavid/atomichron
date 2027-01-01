@@ -103,6 +103,18 @@ HANG_LIP = 2.4                # body left behind the head
 
 PIGTAIL_X, PIGTAIL_W = 120.0, 6.0
 
+# Zip-tie staples on the body floor: two legs and a bar, with a gap under
+# the bar for a 2.5 mm tie. The bar lies along y, the way the wires run,
+# so the tie wraps the bundle. The bar is a 4 mm bridge when printing
+# (front down), which needs no support. They stand off the cell blocks
+# because a loop on the side of a wall would be an overhang, and a slot
+# through the wall would put the tie against a cell.
+TIE_LEN, TIE_BAR_W = 8.0, 3.0      # along y, along x
+TIE_LEG = 2.0                      # each leg, along y
+TIE_GAP_H, TIE_BAR_T = 2.0, 1.6    # room under the bar, bar thickness
+TIE_OFF_WALL = 2.5                 # from a cell block's inner wall
+TIE_Y = (38.0, 88.0)               # either side of the thumb notch
+
 W = PANEL_W + 2 * POCKET_CLR + 2 * BORDER
 H = PANEL_H + 2 * POCKET_CLR + 2 * BORDER
 D = FLOOR + BAY_DEPTH         # body depth
@@ -135,6 +147,27 @@ def prism_along_y(points_xz, y0, y1):
     cs = CrossSection([points_xz])
     assert cs.area() > 0, "outline must run anticlockwise"
     return cs.extrude(y1 - y0).rotate((90, 0, 0)).translate((0, y1, 0))
+
+
+def tie_staple(xc, yc):
+    x0, x1 = xc - TIE_BAR_W / 2, xc + TIE_BAR_W / 2
+    y0, y1 = yc - TIE_LEN / 2, yc + TIE_LEN / 2
+    top = FLOOR + TIE_GAP_H + TIE_BAR_T
+    # Legs start inside the floor so they fuse with it.
+    m = box(x0, y0, FLOOR - 0.5, x1, y0 + TIE_LEG, top)
+    m += box(x0, y1 - TIE_LEG, FLOOR - 0.5, x1, y1, top)
+    return m + box(x0, y0, FLOOR + TIE_GAP_H, x1, y1, top)
+
+
+def tie_sites():
+    """Centres of the staples: two by each cell block for the cell leads,
+    one past the charger's wire end, one inside the pigtail slot."""
+    off = TIE_OFF_WALL + TIE_BAR_W / 2
+    sites = [(side_block_x(0)[1] + off, y) for y in TIE_Y]
+    sites += [(side_block_x(1)[0] - off, y) for y in TIE_Y]
+    sites.append((CHG_X, WALL + CHG_L + 1.5 + 3.0 + TIE_LEN / 2))
+    sites.append((PIGTAIL_X, WALL + 4.0 + TIE_LEN / 2))
+    return sites
 
 
 def corners():
@@ -250,6 +283,9 @@ def make_body():
              CHG_X + USB_RECESS_W / 2, WALL - USB_WEB, uz + USB_RECESS_H / 2)
     m -= box(CHG_X - USB_SOCKET_W / 2 - 0.3, -1, uz - USB_SOCKET_H / 2 - 0.3,
              CHG_X + USB_SOCKET_W / 2 + 0.3, WALL + 1, uz + USB_SOCKET_H / 2 + 0.3)
+
+    for x, y in tie_sites():
+        m += tie_staple(x, y)
 
     # Ribbon passes from the glass, round its bottom edge, into the body.
     m -= box(RIBBON_X - 10, WALL, -1, RIBBON_X + 10, BORDER + 0.5, FLOOR + 0.01)
