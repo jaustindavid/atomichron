@@ -43,8 +43,8 @@ Two frames:
 Everything is assembled in the case frame; from_stand() brings in what is
 built in the stand frame.
 
-THE MODULE'S NUMBERS ARE FROM THE DATA SHEET AND FROM MEMORY, not yet
-from the part. Check the ones marked CHECK before printing.
+The module's numbers were measured on the part (2027-01-01), except the
+size of the lit area, which is the data sheet's.
 
 Run:  mech/.venv/bin/python mech/case29/case29.py [out_dir]
 """
@@ -56,14 +56,17 @@ import numpy as np
 import trimesh
 from manifold3d import CrossSection, JoinType, Manifold
 
-# ---- the display module (front view) -------------------------------------
-MOD_W, MOD_H = 89.5, 38.0     # CHECK board outline
+# ---- the display module (front view), measured ---------------------------
+MOD_W, MOD_H = 89.4, 38.4     # board outline
 MOD_PCB_T = 1.6
-MOD_STACK = 2.8               # CHECK back of the board to the front of the glass
-ACT_W, ACT_H = 66.9, 29.06    # lit area
-ACT_X0 = 9.7                  # CHECK board's left edge to the lit area
-ACT_Y0 = (MOD_H - ACT_H) / 2  # CHECK board's bottom edge to the lit area
-COMP_CLR = 4.0                # CHECK tallest part on the back of the board, bar the plug
+MOD_STACK = 3.0               # back of the board to the front of the glass
+ACT_W, ACT_H = 66.9, 29.06    # lit area (data sheet)
+ACT_X0 = 7.5                  # board's left edge to the lit area, "or slightly less"
+ACT_Y0 = 4.2                  # board's bottom edge to the lit area, "or less"
+# Behind the board: an inductor stands 2.8 (5.8 overall). The plug at the
+# left end stands 5.9 (8.9 overall) and overhangs the left edge; it is
+# over the wiring zone, which is open to the full depth.
+COMP_CLR = 4.0
 WIRE_ZONE = 15.0              # room left of the board for the plug and its wires
 
 # ---- measured earlier, for the 7.5" case ----------------------------------
@@ -85,11 +88,11 @@ CHAMFER = 1.0                 # on every sharp outside edge, measured along each
 FACE_T = 1.6                  # bezel in front of the glass
 POCKET_D = MOD_STACK + 0.2
 POCKET_CLR = 0.3              # round the board
-POCKET_EXTRA_R = 0.7          # more at the right end, where the ribbon folds round
+POCKET_EXTRA_R = 1.2          # more at the right end: the ribbon folds round there, proud of the edge
 REST = 1.5                    # how far the board's long edges sit on the walls
 BORDER_Y = 3.5                # face above and below the board
 BORDER_R = 9.0                # face right of the board; holds the screws
-WINDOW_GAP = 0.5              # window is this much larger than the lit area
+WINDOW_GAP = 0.5              # window is this much larger than the lit area; covers the "or less"
 BEVEL = 0.8
 
 BAY_W = CELL_D + 0.4
