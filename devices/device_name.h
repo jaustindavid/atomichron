@@ -38,6 +38,11 @@
 // the Waveshare 2.9" module; 75 is the 7.5" V2 panel on the driver HAT.
 // #define MARTEN_PANEL 75
 
+// ESP32 (marten) clocks with the 2.9" module only: the module's VCC wire
+// goes to D0 instead of 3V3, so the firmware can cut the module's power
+// between updates (it draws about 0.1 mA otherwise). XIAO ESP32-C6 only.
+// #define MARTEN_PANEL_PWR 1
+
 // ESP32 (marten) clocks only: the battery divider is fitted on D2 (two 1M
 // resistors and 0.1 uF; see fw/marten/marten.ino), so report vbat.
 // #define MARTEN_VBAT 1

@@ -128,16 +128,31 @@ static const int PIN_SCK = 4, PIN_MOSI = 6;
 #error "marten: no pin map for this board; add one above"
 #endif
 
-// The driver HAT's PWR pin switches the panel's supply. It is driven high
-// and held high through deep sleep, which is the same as wiring it to
-// 3V3. (Cutting it during sleep might save a little current, but CS and
-// RST are held high then and would feed an unpowered panel through its
-// input protection; not tried.) -1 = not wired.
-#if MARTEN_PANEL == 75 && defined(MARTEN_PIN_PWR)
+// Panel power, in two flavours. -1 = not wired.
+//
+// 7.5": the driver HAT's PWR pin switches the panel's supply. It is driven
+// high and held high through deep sleep, which is the same as wiring it
+// to 3V3. (Cutting it during sleep has not been tried there.)
+//
+// 2.9", only with `#define MARTEN_PANEL_PWR 1` in the device header: the
+// module's VCC wire goes to this pin INSTEAD of 3V3, and the pin is the
+// module's whole supply. The module has no power pin of its own, and its
+// regulator and level shifter were measured on monte (2027-01-01) at
+// about 0.1 mA all the time, several times what the XIAO itself draws
+// asleep. So the pin is high only while the panel is being driven (about
+// 14 mA in a refresh, within what a pin at full drive strength supplies)
+// and low the rest of the time, with every line to the module low too so
+// nothing feeds it through its inputs. The price is that the panel wakes
+// with its image memory empty; see panelPartialOld().
+#if defined(MARTEN_PIN_PWR) && (MARTEN_PANEL == 75 || defined(MARTEN_PANEL_PWR))
 static const int PIN_PWR = MARTEN_PIN_PWR;
 #else
 static const int PIN_PWR = -1;
 #endif
+// True when the panel is unpowered between updates (the 2.9" flavour).
+static const bool PANEL_SWITCHED = (MARTEN_PANEL == 29) && (PIN_PWR >= 0);
+// True when a quick refresh must first be told what is on the glass.
+static const bool PANEL_NEEDS_OLD = (MARTEN_PANEL == 75) || PANEL_SWITCHED;
 
 // --------------------------------------------- state that survives sleep --
 
@@ -237,7 +252,7 @@ static bool timeValid() { return time(nullptr) > 1700000000; }
 // --------------------------------------------------------------- panel --
 // Two drivers behind the same three calls:
 //   panelFull()        show fb with a full (flashing) refresh
-//   panelPartialOld()  7.5" only: fb holds what is on the glass now
+//   panelPartialOld()  where PANEL_NEEDS_OLD: fb holds what is on the glass now
 //   panelPartial()     show fb with a quick refresh of what changed
 // Each leaves the panel in its deep sleep.
 
@@ -384,7 +399,31 @@ static void panelSleep() {
     cmd(0x10); data(0x01);
 }
 
-static long panelFull() {
+// Switched supply only (PANEL_SWITCHED); otherwise these do nothing.
+// Up: supply first, then the lines. Down: every line low first, then the
+// supply, so the module is never fed through an input. MOSI is left low
+// by clocking out a zero byte with the panel deselected.
+static void panelPowerUp() {
+    if (!PANEL_SWITCHED) return;
+    digitalWrite(PIN_PWR, HIGH);
+    delay(10);                              // the module's regulator and capacitors
+    digitalWrite(PIN_CS, HIGH);
+    digitalWrite(PIN_DC, HIGH);
+    digitalWrite(PIN_RST, HIGH);
+    delay(2);
+}
+
+static void panelPowerDown() {
+    if (!PANEL_SWITCHED) return;
+    SPI.transfer(0x00);                     // CS is high: nobody is listening
+    digitalWrite(PIN_CS, LOW);
+    digitalWrite(PIN_DC, LOW);
+    digitalWrite(PIN_RST, LOW);
+    digitalWrite(PIN_PWR, LOW);
+}
+
+// Reset and set up the controller from nothing.
+static void panelInit() {
     digitalWrite(PIN_RST, HIGH); delay(20);
     digitalWrite(PIN_RST, LOW);  delay(5);
     digitalWrite(PIN_RST, HIGH); delay(20);
@@ -397,7 +436,11 @@ static long panelFull() {
     cmd(0x21); data(0x00); data(0x80);
     cmd(0x18); data(0x80);
     setWindowFull();
+}
 
+static long panelFull() {
+    panelPowerUp();
+    panelInit();
     writeRam(0x24);
     writeRam(0x26);
     cmd(0x22); data(0xF7);
@@ -405,13 +448,32 @@ static long panelFull() {
     delay(10);
     long took = waitIdleNap(15000);
     panelSleep();
+    panelPowerDown();
     return took;
 }
 
+// Switched supply only. A quick refresh drives each pixel by comparing
+// the new image with the previous one, which the controller normally
+// still holds from last time. Having been unpowered it holds nothing, so
+// it is set up from scratch and given the previous image (in fb) as its
+// "old" memory; panelPartial() then carries on without its usual reset.
+// NOT YET PROVEN ON HARDWARE: if quick refreshes come out wrong with the
+// switched supply, this sequence is the place to look.
+static void panelPartialOld() {
+    if (!PANEL_SWITCHED) return;
+    panelPowerUp();
+    panelInit();
+    writeRam(0x26);
+}
+
 static long panelPartial() {
-    digitalWrite(PIN_RST, LOW);  delay(2);
-    digitalWrite(PIN_RST, HIGH); delay(2);
-    waitIdle(2000);
+    if (!PANEL_SWITCHED) {
+        // The short reset pulse is what wakes the controller from its
+        // deep sleep. (Switched: panelPartialOld() has just set it up.)
+        digitalWrite(PIN_RST, LOW);  delay(2);
+        digitalWrite(PIN_RST, HIGH); delay(2);
+        waitIdle(2000);
+    }
 
     cmd(0x32);
     for (size_t i = 0; i < sizeof(LUT_PARTIAL); i++) data(LUT_PARTIAL[i]);
@@ -432,6 +494,7 @@ static long panelPartial() {
     delay(5);
     long took = waitIdleNap(5000);
     panelSleep();
+    panelPowerDown();
     return took;
 }
 
@@ -831,15 +894,14 @@ static void show(int hh, int mm, long bucket = -1, int date = -1, int wx = WX_BL
     bool full = !g_baseValid || hh < 0 || g_lastShownMin < 0 ||
                 bucket != g_lastFullBucket;
     if (full && hh >= 0) g_lastFullBucket = bucket;
-#if MARTEN_PANEL == 75
-    // A quick refresh on this panel needs the image it is replacing; it
+    // Where a quick refresh needs the image it is replacing (the 7.5"
+    // panel, and a 2.9" whose supply is switched off between updates), it
     // is redrawn from the time and date last shown (never dashes: those
     // always take the full path above).
-    if (!full) {
+    if (!full && PANEL_NEEDS_OLD) {
         drawFace(g_lastShownMin, g_lastShownDate, g_lastShownWx);
         panelPartialOld();
     }
-#endif
     drawFace(key, date, wx);
     g_lastNapMs = 0;
     g_lastRefreshMs = full ? panelFull() : panelPartial();
@@ -1280,14 +1342,18 @@ static bool syncDue() {
 // driven, and a floating CS or RST next to a clock line is an invitation
 // for the panel's controller to see garbage or a reset. The hold keeps
 // them where they are; setup() releases it.
+//
+// With a switched panel supply the three are latched LOW instead: the
+// panel is unpowered, and a high line would feed it through its inputs.
 static void sleepFor(long secs) {
     if (secs < 1) secs = 1;
-    digitalWrite(PIN_CS, HIGH);
-    digitalWrite(PIN_RST, HIGH);
+    const int level = PANEL_SWITCHED ? LOW : HIGH;
+    digitalWrite(PIN_CS, level);
+    digitalWrite(PIN_RST, level);
     gpio_hold_en((gpio_num_t)PIN_CS);
     gpio_hold_en((gpio_num_t)PIN_RST);
     if (PIN_PWR >= 0) {
-        digitalWrite(PIN_PWR, HIGH);
+        digitalWrite(PIN_PWR, level);
         gpio_hold_en((gpio_num_t)PIN_PWR);
     }
     Serial.flush();
@@ -1371,15 +1437,20 @@ void setup() {
 
     gpio_hold_dis((gpio_num_t)PIN_CS);
     gpio_hold_dis((gpio_num_t)PIN_RST);
+    // A switched panel supply starts (and mostly stays) off, with the
+    // panel's lines low; panelPowerUp() raises them when it is needed.
+    const int idle = PANEL_SWITCHED ? LOW : HIGH;
     if (PIN_PWR >= 0) {
         gpio_hold_dis((gpio_num_t)PIN_PWR);
         pinMode(PIN_PWR, OUTPUT);
-        digitalWrite(PIN_PWR, HIGH);
-        if (cold) delay(20);                // the panel's supply has only just come up
+        digitalWrite(PIN_PWR, idle);
+        // As the panel's whole supply the pin needs all the drive it has.
+        if (PANEL_SWITCHED) gpio_set_drive_capability((gpio_num_t)PIN_PWR, GPIO_DRIVE_CAP_3);
+        else if (cold) delay(20);           // the panel's supply has only just come up
     }
-    pinMode(PIN_CS, OUTPUT);   digitalWrite(PIN_CS, HIGH);
-    pinMode(PIN_DC, OUTPUT);   digitalWrite(PIN_DC, HIGH);
-    pinMode(PIN_RST, OUTPUT);  digitalWrite(PIN_RST, HIGH);
+    pinMode(PIN_CS, OUTPUT);   digitalWrite(PIN_CS, idle);
+    pinMode(PIN_DC, OUTPUT);   digitalWrite(PIN_DC, idle);
+    pinMode(PIN_RST, OUTPUT);  digitalWrite(PIN_RST, idle);
     // Pulled towards "idle", so a board with no panel fitted does not sit
     // out every timeout.
     pinMode(PIN_BUSY, BUSY_WHEN == HIGH ? INPUT_PULLDOWN : INPUT_PULLUP);
