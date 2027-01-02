@@ -175,7 +175,7 @@ RTC_DATA_ATTR static long g_rotation      = 0;
 RTC_DATA_ATTR static long g_fullRefreshS  = 3600;
 #if MARTEN_PANEL == 75
 // hour_format: 24, or 12 for a 12-hour face with AM / PM (7.5" only so
-// far; see drawTime12). Anything but 12 means 24.
+// far; see drawTimeHack). Anything but 12 means 24.
 RTC_DATA_ATTR static long g_hourFormat    = 24;
 #endif
 
@@ -730,28 +730,43 @@ static void drawIcon(int id, int x, int y) {
             if (row[ix / 8] & (0x80 >> (ix & 7))) px(x + ix, y + iy);
 }
 
-// The time on the 12-hour face (hour_format 12). The leading digit can
-// only be blank or 1, so its cell is one stroke wide; the other three
-// digits keep their size and slide left into the room that frees, and AM
-// and PM take the right-hand end, AM level with the top of the digits and
+// The time on the 7.5" face, in Hack Bold like the 2.9" clocks. The
+// digits, their stretch and every position here come from gen_font75.py
+// (TIME75_* in font75.h), which explains the sizes. Each digit's glyph is
+// a full cell wide with the pen at the top of its ink.
+//
+// hour_format 12: no leading zero (that cell stays blank for 1 to 9), and
+// AM or PM at the right-hand end, AM level with the top of the digits and
 // PM with the bottom, LCD fashion. Only the one that applies is drawn.
 // Midnight is 12:00 AM and noon 12:00 PM.
-static const int T12_ONE_X = 32;            // left edge of the leading 1's stroke
-static const int T12_DIGIT_X[3] = { 96, 334, 500 };
-static const int T12_COLON_X = 290;
-static const int T12_AMPM_X = 668, T12_AM_BASE = 90, T12_PM_BASE = 250;
-static void drawTime12(int hh, int mm) {
+// hour_format 24: all four digits, moved right to sit centred, since
+// nothing stands in the AM / PM column.
+//
+// Until 2027-01 this face was seven-segment shapes; the 12-hour version
+// of that gave the leading 1 a slot one stroke wide. The segments remain
+// for the --:-- dashes (drawTime).
+static void drawTimeHack(int hh, int mm) {
     memset(fb, 0xFF, sizeof(fb));
-    const int h12 = (hh % 12) ? (hh % 12) : 12;
-    // The 1 is the two right-hand strokes of a full-width cell, so that
-    // cell starts off the left of the glass; px() drops what falls outside.
-    if (h12 >= 10) drawGlyphAt(T12_ONE_X - (DIGIT_W - DIGIT_T), SEG[1]);
-    drawGlyphAt(T12_DIGIT_X[0], SEG[h12 % 10]);
-    drawGlyphAt(T12_DIGIT_X[1], SEG[mm / 10]);
-    drawGlyphAt(T12_DIGIT_X[2], SEG[mm % 10]);
-    drawColonAt(T12_COLON_X);
-    if (hh < 12) drawText(FONT_AMPM, T12_AMPM_X, T12_AM_BASE, "AM");
-    else         drawText(FONT_AMPM, T12_AMPM_X, T12_PM_BASE, "PM");
+    const bool h12 = (g_hourFormat == 12);
+    const int dx = h12 ? 0 : TIME75_SHIFT_24;
+    int hour = hh;
+    if (h12) hour = (hh % 12) ? (hh % 12) : 12;
+    char d[4][2] = { { (char)('0' + hour / 10), 0 }, { (char)('0' + hour % 10), 0 },
+                     { (char)('0' + mm / 10), 0 },   { (char)('0' + mm % 10), 0 } };
+    for (int i = 0; i < 4; i++) {
+        if (i == 0 && h12 && hour < 10) continue;
+        drawText(FONT_TIME, TIME75_X[i] + dx, TIME75_Y, d[i]);
+    }
+    for (int k = -1; k <= 1; k += 2) {
+        const int cy = TIME75_COLON_Y + k * TIME75_COLON_DY;
+        for (int y = -TIME75_COLON_HALF; y <= TIME75_COLON_HALF; y++)
+            for (int x = -TIME75_COLON_HALF; x <= TIME75_COLON_HALF; x++)
+                px(TIME75_COLON_X + dx + x, cy + y);
+    }
+    if (h12) {
+        if (hh < 12) drawText(FONT_AMPM, TIME75_AMPM_X, TIME75_AM_BASE, "AM");
+        else         drawText(FONT_AMPM, TIME75_AMPM_X, TIME75_PM_BASE, "PM");
+    }
 }
 
 // The band under the time. Left: day over date. Right: the temperature,
@@ -900,9 +915,9 @@ static int wxFor(time_t shown) {
 static void drawFace(int key, int date, int wx) {
 #if MARTEN_PANEL == 75
     // `key` is always minutes on the 24-hour clock; only the drawing
-    // differs. Dashes use the 24-hour layout either way.
-    if (key >= 0 && g_hourFormat == 12) drawTime12(key / 60, key % 60);
-    else drawTime(key < 0 ? -1 : key / 60, key < 0 ? 0 : key % 60);
+    // differs. Dashes are seven-segment shapes in either format.
+    if (key >= 0) drawTimeHack(key / 60, key % 60);
+    else drawTime(-1, 0);
     drawBand(date, wx);
 #else
     // Dashes are segments and stand alone: with no trusted time there is
