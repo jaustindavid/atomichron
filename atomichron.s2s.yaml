@@ -141,6 +141,22 @@ vars:
       How many seconds ahead of the real time the display runs at the
       moment it is drawn.
 
+  hour_format:
+    label: "Hour format"
+    type: int
+    default: 24
+    scope: [app, device]
+    enum:
+      - {value: 24, label: "24-hour"}
+      - {value: 12, label: "12-hour with AM / PM"}
+    help: |
+      How the hour is shown. `24`: 00:00 to 23:59. `12`: 12:00 AM to
+      11:59 PM, with no leading zero and a small AM or PM beside the time;
+      midnight is 12:00 AM and noon 12:00 PM.
+
+      Only the 7.5" marten face has a 12-hour layout so far; the 2.9"
+      clocks ignore this and stay on 24.
+
   display_rotation:
     type: int
     default: 0

@@ -173,6 +173,11 @@ RTC_DATA_ATTR static long g_syncRetryS    = 30 * 60;
 RTC_DATA_ATTR static long g_bootAwakeS    = 120;
 RTC_DATA_ATTR static long g_rotation      = 0;
 RTC_DATA_ATTR static long g_fullRefreshS  = 3600;
+#if MARTEN_PANEL == 75
+// hour_format: 24, or 12 for a 12-hour face with AM / PM (7.5" only so
+// far; see drawTime12). Anything but 12 means 24.
+RTC_DATA_ATTR static long g_hourFormat    = 24;
+#endif
 
 // Weather (docs/wx-job-spec.md). Both faces show it; only the 7.5" one
 // has room to say "Feels like" over the number.
@@ -192,6 +197,9 @@ static const Tunable TUNABLES[] = {
     { "boot_awake_s",     &g_bootAwakeS,    120,       30,   3600 },
     { "display_rotation", &g_rotation,      0,         0,    1 },
     { "full_refresh_s",   &g_fullRefreshS,  3600,      300,  86400 },
+#if MARTEN_PANEL == 75
+    { "hour_format",      &g_hourFormat,    24,        12,   24 },
+#endif
     { "wx_lead_s",        &g_wxLeadS,       1800,      0,    21600 },
     { "wx_max_age_s",     &g_wxMaxAgeS,     43200,     3600, 172800 },
     { "wx_feels_like",    &g_wxFeels,       1,         0,    1 },
@@ -645,9 +653,10 @@ static const uint8_t SEG[10] = {
 };
 static const uint8_t SEG_DASH = 0b0000001;
 
-static void drawGlyph(int slot, uint8_t s) {
+// A seven-segment glyph whose cell starts at x0.
+static void drawGlyphAt(int x0, uint8_t s) {
     const int half = DIGIT_T / 2, gap = SEG_GAP;
-    const int xl = DIGIT_X[slot] + half, xr = DIGIT_X[slot] + DIGIT_W - 1 - half;
+    const int xl = x0 + half, xr = x0 + DIGIT_W - 1 - half;
     const int yt = DIGIT_Y + half,       yb = DIGIT_Y + DIGIT_H - 1 - half;
     const int ym = (yt + yb) / 2;
     if (s & 0b1000000) hseg(xl + gap, xr - gap, yt, half);
@@ -659,13 +668,17 @@ static void drawGlyph(int slot, uint8_t s) {
     if (s & 0b0000001) hseg(xl + gap, xr - gap, ym, half);
 }
 
-static void drawColon() {
+static void drawGlyph(int slot, uint8_t s) { drawGlyphAt(DIGIT_X[slot], s); }
+
+static void drawColonAt(int cx) {
     for (int k = -1; k <= 1; k += 2) {
         int cy = DIGIT_Y + DIGIT_H / 2 + k * COLON_DY;
         for (int dy = -COLON_HALF; dy <= COLON_HALF; dy++)
-            for (int dx = -COLON_HALF; dx <= COLON_HALF; dx++) px(COLON_X + dx, cy + dy);
+            for (int dx = -COLON_HALF; dx <= COLON_HALF; dx++) px(cx + dx, cy + dy);
     }
 }
+
+static void drawColon() { drawColonAt(COLON_X); }
 
 // hh < 0 draws --:--
 static void drawTime(int hh, int mm) {
@@ -715,6 +728,30 @@ static void drawIcon(int id, int x, int y) {
     for (int iy = 0; iy < ICON75_SIZE; iy++, row += ICON75_ROW_BYTES)
         for (int ix = 0; ix < ICON75_SIZE; ix++)
             if (row[ix / 8] & (0x80 >> (ix & 7))) px(x + ix, y + iy);
+}
+
+// The time on the 12-hour face (hour_format 12). The leading digit can
+// only be blank or 1, so its cell is one stroke wide; the other three
+// digits keep their size and slide left into the room that frees, and AM
+// and PM take the right-hand end, AM level with the top of the digits and
+// PM with the bottom, LCD fashion. Only the one that applies is drawn.
+// Midnight is 12:00 AM and noon 12:00 PM.
+static const int T12_ONE_X = 32;            // left edge of the leading 1's stroke
+static const int T12_DIGIT_X[3] = { 96, 334, 500 };
+static const int T12_COLON_X = 290;
+static const int T12_AMPM_X = 668, T12_AM_BASE = 90, T12_PM_BASE = 250;
+static void drawTime12(int hh, int mm) {
+    memset(fb, 0xFF, sizeof(fb));
+    const int h12 = (hh % 12) ? (hh % 12) : 12;
+    // The 1 is the two right-hand strokes of a full-width cell, so that
+    // cell starts off the left of the glass; px() drops what falls outside.
+    if (h12 >= 10) drawGlyphAt(T12_ONE_X - (DIGIT_W - DIGIT_T), SEG[1]);
+    drawGlyphAt(T12_DIGIT_X[0], SEG[h12 % 10]);
+    drawGlyphAt(T12_DIGIT_X[1], SEG[mm / 10]);
+    drawGlyphAt(T12_DIGIT_X[2], SEG[mm % 10]);
+    drawColonAt(T12_COLON_X);
+    if (hh < 12) drawText(FONT_AMPM, T12_AMPM_X, T12_AM_BASE, "AM");
+    else         drawText(FONT_AMPM, T12_AMPM_X, T12_PM_BASE, "PM");
 }
 
 // The band under the time. Left: day over date. Right: the temperature,
@@ -862,7 +899,10 @@ static int wxFor(time_t shown) {
 // g_lastShownDate, `wx` as g_lastShownWx.
 static void drawFace(int key, int date, int wx) {
 #if MARTEN_PANEL == 75
-    drawTime(key < 0 ? -1 : key / 60, key < 0 ? 0 : key % 60);
+    // `key` is always minutes on the 24-hour clock; only the drawing
+    // differs. Dashes use the 24-hour layout either way.
+    if (key >= 0 && g_hourFormat == 12) drawTime12(key / 60, key % 60);
+    else drawTime(key < 0 ? -1 : key / 60, key < 0 ? 0 : key % 60);
     drawBand(date, wx);
 #else
     // Dashes are segments and stand alone: with no trusted time there is
@@ -1026,6 +1066,9 @@ static void s2Sync() {
     double v;
     Stra2us::Result r;
     long oldRotation = g_rotation;
+#if MARTEN_PANEL == 75
+    long oldHourFormat = g_hourFormat;
+#endif
 
     r = g_s2.getNumber("timezone_offset_hours", v);
     if (r == Stra2us::FOUND) {
@@ -1060,7 +1103,14 @@ static void s2Sync() {
         }
     }
 
-    if (g_rotation != oldRotation) {
+    // A change of rotation or of hour format must repaint from scratch
+    // even if the minute has not changed: a quick refresh would be told
+    // the old picture in the new layout.
+    bool relaid = g_rotation != oldRotation;
+#if MARTEN_PANEL == 75
+    relaid = relaid || g_hourFormat != oldHourFormat;
+#endif
+    if (relaid) {
         g_lastShownMin = -3;
         g_lastSlot = 0;
     }

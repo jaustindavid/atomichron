@@ -2,8 +2,8 @@
 """Make fw/marten/font75.h: one-bit glyphs for the 7.5" clock face.
 
 Only the characters the face uses are included, in four sizes: one for
-the day and date, a large one for the temperature, and two small ones
-for the unit letter and the "Feels like" label. The source
+the day and date, a large one for the temperature, and small ones for
+the unit letter, the "Feels like" label and AM / PM. The source
 is DejaVu Sans Bold (the copy that ships with matplotlib), whose licence
 allows this: https://dejavu-fonts.github.io/License.html
 
@@ -25,6 +25,7 @@ FONTS = [
     ("FONT_LARGE", 120, "0123456789-" + DEGREE),          # cap height about 87 px
     ("FONT_UNIT", 50, "FC"),                              # the unit, under the degree sign
     ("FONT_LABEL", 34, "Feslik "),                        # "Feels like"
+    ("FONT_AMPM", 52, "AMP"),                             # beside the time, 12-hour face
 ]
 
 
