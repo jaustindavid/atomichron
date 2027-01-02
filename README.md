@@ -127,6 +127,12 @@ raccoons and tanuki. The animal says what the clock is built on:
   credentials from the device header, flashing over USB. Shares fisher's Stra2us and
   crypto sources; its panel and drawing code is still a hand-kept copy.
   No battery sensing until a voltage divider is fitted.
+  Without Stra2us it is still a clock (time by NTP, no weather), and the
+  strip then shows a Wi-Fi mark in the weather's place. Two options, both
+  off by default: `open_wifi` lets a clock that cannot get the time over
+  its own network borrow an open one (the face marks it), and
+  `wobble_min_seconds` / `wobble_max_seconds` let the shown time drift
+  about the true time, as critterchron's clocks do.
 - `fw/stepper/` — the two-handed mechanical clock on a Photon 2
   (florence_fisher): one geared stepper drives both hands at 16 steps a
   minute through the printed gear train. Always powered, always online.

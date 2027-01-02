@@ -98,6 +98,9 @@ vars:
       trying again. Has no effect after a successful sync. Each attempt holds the radio on for up to 45 s, so a
       small value drains the battery of a clock that has lost its Wi-Fi.
 
+      On marten (ESP32) clocks this is the first wait: it doubles with
+      each failure in a row, up to a day.
+
   sync_stale_s:
     type: int
     default: 259200
@@ -156,6 +159,53 @@ vars:
 
       Only the 7.5" marten face has a 12-hour layout so far; the 2.9"
       clocks ignore this and stay on 24.
+
+  wobble_min_seconds:
+    label: "Time wobble: lowest offset"
+    type: int
+    default: 0
+    scope: [app, device]
+    range: [-3600, 3600]
+    help: |
+      Wobbly time, as on the critterchron clocks: the time on the face
+      drifts about the true time, always between `wobble_min_seconds` and
+      `wobble_max_seconds` ahead of it (negative is behind). It runs 30%
+      fast or slow towards an offset picked at random in that range, then
+      picks another. The date follows the wobbled time.
+
+      Both 0 (the default) is off: the face shows the true time. Syncing
+      and the choice of forecast are never affected. Marten (ESP32) clocks
+      only.
+
+  wobble_max_seconds:
+    label: "Time wobble: highest offset"
+    type: int
+    default: 0
+    scope: [app, device]
+    range: [-3600, 3600]
+    help: |
+      Upper end of the wobble; see `wobble_min_seconds`. For a clock that
+      is always 2 to 5 minutes fast, set 120 and 300.
+
+  open_wifi:
+    label: "Borrow open Wi-Fi"
+    type: int
+    default: 0
+    scope: [app, device]
+    enum:
+      - {value: 0, label: "No"}
+      - {value: 1, label: "Yes"}
+    help: |
+      When a sync gets no time over the clock's own network, whether it
+      may scan for networks with no password and try up to three of them
+      (Stra2us first, then NTP). One that gives no time is passed over; a
+      sign-in page is not handled. While the clock is running on a
+      borrowed network the face shows a Wi-Fi warning mark, with the
+      network's name if there is no forecast, and the status line has
+      `net=open:<name>`.
+
+      A clock that has never reached Stra2us goes by `MARTEN_OPEN_WIFI`
+      in its device header instead. Marten (ESP32) clocks only.
 
   display_rotation:
     type: int

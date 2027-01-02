@@ -38,6 +38,7 @@ HACK = Path(__file__).parent / "fonts/Hack-Bold.ttf"
 TIME_CELL_W, TIME_CELL_H = 65, 98   # fisher.cpp's DIGIT_W and DIGIT_H
 TIME_SIDE = 1                       # clear pixels kept each side of the widest digit
 TEXT_CHARS = "0123456789-ADEFHIMNORSTUW " + gf.DEGREE
+NAME_SIZE = 16                      # the network's name: small, but any ASCII
 UNIT_SCALE = 0.57                   # unit letter's size as a share of the text's
 # The strip's layout, repeated from fisher.cpp so that a font change that
 # no longer fits is caught here and not on the glass.
@@ -150,7 +151,10 @@ def main():
     text_size, unit_size = strip_sizes()
     for name, size, chars in [("FONT29_TIME", None, "0123456789"),
                               ("FONT29_TEXT", text_size, TEXT_CHARS),
-                              ("FONT29_UNIT", unit_size, "FC")]:
+                              ("FONT29_UNIT", unit_size, "FC"),
+                              # A network's name or "NTP", when the strip
+                              # shows where the time came from (marten).
+                              ("FONT29_NAME", NAME_SIZE, gf.ASCII)]:
         if size is None:
             glyphs = tglyphs
         else:
@@ -159,7 +163,7 @@ def main():
         for g in glyphs:
             assert g["w"] < 256 and g["h"] < 256 and g["adv"] < 256
             assert -128 <= g["xoff"] < 128 and -128 <= g["yoff"] < 128
-            c = "'\\x7f'" if g["c"] == gf.DEGREE else f"'{g['c']}'"
+            c = gf.c_char(g["c"])
             table.append(f"    {{ {c}, {g['w']}, {g['h']}, {g['adv']}, {g['xoff']}, {g['yoff']}, {len(bits)} }},")
             bits += g["bits"]
             adv[(name, g["c"])] = g["adv"]

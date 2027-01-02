@@ -186,6 +186,22 @@ RTC_DATA_ATTR static long g_wxMaxAgeS  = 43200;   // oldest forecast worth showi
 RTC_DATA_ATTR static long g_wxFeels    = 1;       // 1 = "feels like", 0 = actual
 RTC_DATA_ATTR static long g_tempUnit   = 0;       // 0 = Fahrenheit, 1 = Celsius
 
+// Wobbly time (borrowed from critterchron's WobblyTimeSource): the time
+// on the glass drifts about the true time, always between these two
+// offsets in seconds (either may be negative). Both 0, the default, is
+// off. See wobbleStep().
+RTC_DATA_ATTR static long g_wobbleMinS = 0;
+RTC_DATA_ATTR static long g_wobbleMaxS = 0;
+
+// Whether a sync that cannot get the time over the configured network may
+// borrow an open one (see syncOpen). Off unless the device header says
+// `#define MARTEN_OPEN_WIFI 1` or the open_wifi key is set: the header's
+// value is what a clock that has never reached Stra2us goes by.
+#ifndef MARTEN_OPEN_WIFI
+#define MARTEN_OPEN_WIFI 0
+#endif
+RTC_DATA_ATTR static long g_openWifi = MARTEN_OPEN_WIFI;
+
 struct Tunable { const char* key; long* value; long def; long lo; long hi; };
 static const Tunable TUNABLES[] = {
     { "redraw_period_s",  &g_redrawPeriodS, 90,        30,   3600 },
@@ -204,6 +220,9 @@ static const Tunable TUNABLES[] = {
     { "wx_max_age_s",     &g_wxMaxAgeS,     43200,     3600, 172800 },
     { "wx_feels_like",    &g_wxFeels,       1,         0,    1 },
     { "temp_unit",        &g_tempUnit,      0,         0,    1 },
+    { "wobble_min_seconds", &g_wobbleMinS,  0,         -3600, 3600 },
+    { "wobble_max_seconds", &g_wobbleMaxS,  0,         -3600, 3600 },
+    { "open_wifi",        &g_openWifi,      MARTEN_OPEN_WIFI, 0, 1 },
 };
 
 RTC_DATA_ATTR static int64_t  g_lastSync     = 0;
@@ -222,6 +241,22 @@ RTC_DATA_ATTR static int      g_lastShownDate = -1;
 // WX_BLANK (negative) is dashes with no unit letter either, used when even
 // the time is unknown.
 static const int WX_BLANK = -1;
+// Other negative values put "where the time came from" in the weather's
+// place, for a clock with no forecast to show (see faceWx):
+//   SRC_NOLINK         the last sync failed: the Wi-Fi picture struck out
+//   SRC_NTP            the usual network, but the time is NTP's, not
+//                      Stra2us's: the Wi-Fi picture and "NTP"
+//   SRC_OPEN and below a borrowed open network: the Wi-Fi picture with a
+//                      warning triangle, and the network's name. A hash of
+//                      the name is folded in so a different network is a
+//                      different picture.
+// With a forecast on the glass a borrowed network still shows: the
+// warning picture takes the weather picture's place (its WxIcon field
+// holds NETI_WARN). So an unplanned network is never silent.
+static const int SRC_NOLINK = -2, SRC_NTP = -3, SRC_OPEN = -4;
+// Pictures after the weather ones in ICON29 / ICON75; gen_icons75.py's
+// NAMES is the order.
+enum NetIcon { NETI_WARN = 12, NETI_OFF = 13, NETI_WIFI = 14 };
 RTC_DATA_ATTR static int      g_lastShownWx  = WX_BLANK;
 // The forecast as last read from Stra2us, kept through sleep so that a
 // failed sync does not blank it; its age and coverage do, in time.
@@ -253,6 +288,24 @@ RTC_DATA_ATTR static bool     g_rateFromHint = false; // still running on the st
 RTC_DATA_ATTR static char     g_timeSrc[6]   = "none";
 RTC_DATA_ATTR static long     g_timeRttMs    = -1;
 RTC_DATA_ATTR static char     g_s2Status[64] = "off";
+// The network the last successful sync used: whether it was a borrowed
+// open one, and if so its name. g_shownNet is the name as it stands on
+// the glass, which a quick refresh needs in order to redraw the old image.
+RTC_DATA_ATTR static bool     g_netOpen      = false;
+RTC_DATA_ATTR static char     g_netName[33]  = "";
+RTC_DATA_ATTR static char     g_shownNet[33] = "";
+static const char*            g_drawNet      = g_netName;   // which of the two drawFace prints
+// Failed syncs in a row, which stretches the wait before the next try
+// (retryDelay), and where in the list of open networks the next try
+// starts (syncOpen).
+RTC_DATA_ATTR static int      g_syncFails    = 0;
+RTC_DATA_ATTR static int      g_openNext     = 0;
+// Wobbly time: the offset now, the one it is heading for, and the slot
+// it was last moved at.
+RTC_DATA_ATTR static float    g_wobOffset    = 0;
+RTC_DATA_ATTR static float    g_wobTarget    = 0;
+RTC_DATA_ATTR static int64_t  g_wobLast      = 0;
+RTC_DATA_ATTR static bool     g_wobOn        = false;
 
 // Anything after 2023 means the clock has been set at least once.
 static bool timeValid() { return time(nullptr) > 1700000000; }
@@ -794,6 +847,21 @@ static void drawBand(int date, int wx) {
     drawText(FONT_SMALL, BAND_LEFT, BAND_BASE, md);
     int leftEnd = BAND_LEFT + max(textWidth(FONT_SMALL, day), textWidth(FONT_SMALL, md));
 
+    // No forecast, and something to say about the network instead: the
+    // picture against the right margin, and the network's name (or "NTP")
+    // to its left, cut short if it would reach the date.
+    if (wx <= SRC_NOLINK) {
+        int ix = BAND_RIGHT - ICON75_SIZE;
+        drawIcon(wx == SRC_NOLINK ? NETI_OFF : wx == SRC_NTP ? NETI_WIFI : NETI_WARN, ix, ICON_Y);
+        char name[33] = "";
+        if (wx == SRC_NTP) strcpy(name, "NTP");
+        else if (wx <= SRC_OPEN) strlcpy(name, g_drawNet, sizeof(name));
+        int room = ix - 16 - (leftEnd + 24);
+        while (name[0] && textWidth(FONT_LABEL, name) > room) name[strlen(name) - 1] = '\0';
+        drawText(FONT_LABEL, ix - 16 - textWidth(FONT_LABEL, name), BAND_BASE, name);
+        return;
+    }
+
     bool have = wx >= 0 && (wx >> 6) != 0;
     char num[8] = "--";
     if (have) snprintf(num, sizeof(num), "%d", (wx >> 6) - 200);
@@ -878,6 +946,22 @@ static void drawStrip(int date, int wx) {
     drawText(FONT29_TEXT, STRIP_EDGE, STRIP_BASE, left);
     int leftEnd = STRIP_EDGE + textWidth(FONT29_TEXT, left);
 
+    // No forecast, and something to say about the network instead (see
+    // SRC_NOLINK): the network's name or "NTP" from the right edge, cut
+    // short to fit, and the picture before it.
+    if (wx <= SRC_NOLINK) {
+        char name[33] = "";
+        if (wx == SRC_NTP) strcpy(name, "NTP");
+        else if (wx <= SRC_OPEN) strlcpy(name, g_drawNet, sizeof(name));
+        int room = LW - STRIP_EDGE - (leftEnd + 2 * STRIP_ICON_GAP + ICON29_SIZE);
+        while (name[0] && textWidth(FONT29_NAME, name) > room) name[strlen(name) - 1] = '\0';
+        int nx = LW - STRIP_EDGE - textWidth(FONT29_NAME, name);
+        drawText(FONT29_NAME, nx, STRIP_BASE, name);
+        drawIcon(wx == SRC_NOLINK ? NETI_OFF : wx == SRC_NTP ? NETI_WIFI : NETI_WARN,
+                 nx - (name[0] ? STRIP_ICON_GAP : 0) - ICON29_SIZE, STRIP_ICON_Y);
+        return;
+    }
+
     bool have = wx >= 0 && (wx >> 6) != 0;
     char num[8] = "--";
     if (have) snprintf(num, sizeof(num), "%d", (wx >> 6) - 200);
@@ -907,6 +991,64 @@ static int wxFor(time_t shown) {
     int unit = g_tempUnit ? 2 : 0;
     if (st != WX_OK || temp < -199 || temp > 999) return unit;
     return ((((temp + 200) << 4) | (int)icon) << 2) | unit | (g_wxFeels ? 1 : 0);
+}
+
+// What actually goes in the weather's place: the forecast if there is
+// one, and otherwise whatever is worth knowing about how the clock got
+// its time (see SRC_NOLINK). A clock that reached Stra2us over its own
+// network and simply has no forecast keeps its dashes.
+static int faceWx(int wx) {
+    bool have = wx >= 0 && (wx >> 6) != 0;
+    if (have) {
+        if (g_netOpen) wx = (wx & ~(15 << 2)) | (NETI_WARN << 2);
+        return wx;
+    }
+    if (g_lastSyncTry > g_lastSync) return SRC_NOLINK;
+    if (g_netOpen) {
+        uint32_t h = 2166136261u;
+        for (const char* c = g_netName; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
+        return SRC_OPEN - (int)(h & 0x3FFF);
+    }
+    if (strcmp(g_timeSrc, "ntp") == 0) return SRC_NTP;
+    return wx;
+}
+
+// Wobbly time: how many seconds to add to the true time for the redraw
+// at `slot`. The idea and the rates are critterchron's WobblyTimeSource:
+// pick an offset at random between the two limits, run the shown clock
+// 30% fast or 30% slow until it gets there, pick another. The shown time
+// never runs backwards (the slow rate is still forwards), and it is only
+// the face that moves: syncing, rate compensation and the choice of the
+// forecast's hour all stay on true time. The date is worked out from the
+// wobbled time, so a clock that reads 00:01 also reads the new day.
+//
+// A sleeping clock cannot advance a virtual clock continuously as
+// critterchron does, so the offset is moved once per redraw by the time
+// since the last one. Limits of 0 and 0 (the default) turn it off and
+// return the face to true time at the next redraw.
+static const float WOBBLE_RATE = 0.3f;      // how far from 1.0 the shown clock runs
+static long wobbleStep(time_t slot) {
+    long lo = min(g_wobbleMinS, g_wobbleMaxS), hi = max(g_wobbleMinS, g_wobbleMaxS);
+    if (lo == 0 && hi == 0) { g_wobOn = false; g_wobOffset = 0; return 0; }
+    auto pick = [&]() { g_wobTarget = (float)(lo + (long)(esp_random() % (uint32_t)(hi - lo + 1))); };
+    // First use, or the limits have moved and left the offset outside
+    // them: start somewhere inside.
+    if (!g_wobOn || g_wobOffset < lo - 1 || g_wobOffset > hi + 1) {
+        pick();
+        g_wobOffset = g_wobTarget;
+        pick();
+        g_wobLast = (int64_t)slot;
+        g_wobOn = true;
+        return lround(g_wobOffset);
+    }
+    float elapsed = (float)((int64_t)slot - g_wobLast);
+    if (elapsed < 0) elapsed = 0;
+    g_wobLast = (int64_t)slot;
+    float gap = g_wobTarget - g_wobOffset;
+    float step = elapsed * WOBBLE_RATE;
+    if (step >= fabsf(gap)) { g_wobOffset = g_wobTarget; pick(); }
+    else g_wobOffset += (gap > 0) ? step : -step;
+    return lround(g_wobOffset);
 }
 
 // Everything on the glass, from the three values that are remembered
@@ -954,10 +1096,13 @@ static void show(int hh, int mm, long bucket = -1, int date = -1, int wx = WX_BL
     // is redrawn from the time and date last shown (never dashes: those
     // always take the full path above).
     if (!full && PANEL_NEEDS_OLD) {
+        g_drawNet = g_shownNet;
         drawFace(g_lastShownMin, g_lastShownDate, g_lastShownWx);
         panelPartialOld();
     }
+    g_drawNet = g_netName;
     drawFace(key, date, wx);
+    strlcpy(g_shownNet, g_netName, sizeof(g_shownNet));
     g_lastNapMs = 0;
     g_lastRefreshMs = full ? panelFull() : panelPartial();
     g_baseValid = true;
@@ -1161,13 +1306,25 @@ static void s2Sync() {
              wxStatusName((WxStatus)g_wxStatus), wxAge);
     char vbatField[16] = "";
     if (HAVE_VBAT) snprintf(vbatField, sizeof(vbatField), " vbat=%.2f", g_vbat);
-    char hb[640];
+    // net: "home", or "open:<name>" on a borrowed network (spaces in the
+    // name become underscores, to keep the line one field per word).
+    // wobble: (min<now<max) seconds, as critterchron prints it; only when on.
+    char netField[56] = " net=home";
+    if (g_netOpen) {
+        snprintf(netField, sizeof(netField), " net=open:%s", g_netName);
+        for (char* c = netField + 1; *c; c++) if (*c == ' ') *c = '_';
+    }
+    char wobField[48] = "";
+    if (g_wobOn) snprintf(wobField, sizeof(wobField), " wobble=(%ld<%ld<%ld)s",
+                          min(g_wobbleMinS, g_wobbleMaxS), lround(g_wobOffset),
+                          max(g_wobbleMinS, g_wobbleMaxS));
+    char hb[768];
     snprintf(hb, sizeof(hb),
         "up=%lu wall=%lu fw=marten rssi=%d "
         "tz=%.2f dst=%ld drift_s=%ld updates=%lu refresh_ms=%ld cfg=%s "
         "sync_s=%ld redraw_s=%ld offset_s=%ld advance_s=%ld rot=%ld awake_s=%ld full_s=%ld "
         "wakes=%lu sync_ms=%ld chip=%s drift_ms=%ld raw_ppm=%.0f rate_ppm=%.0f rate_src=%s "
-        "time_src=%s rtt_ms=%ld nap_ms=%ld%s%s",
+        "time_src=%s rtt_ms=%ld nap_ms=%ld%s%s%s%s",
         (unsigned long)(millis() / 1000), (unsigned long)time(nullptr),
         (int)WiFi.RSSI(),
         localOffset(time(nullptr)) / 3600.0f, g_dstRule,
@@ -1176,7 +1333,7 @@ static void s2Sync() {
         g_rotation, g_bootAwakeS, g_fullRefreshS, (unsigned long)g_wakes, g_lastSyncMs,
         ESP.getChipModel(), g_lastDriftMs, g_rawPpm, g_rateValid ? g_ratePpm : 0.0f,
         !g_rateValid ? "none" : g_rateFromHint ? "stored" : "measured",
-        g_timeSrc, g_timeRttMs, g_lastNapMs, wxField, vbatField);
+        g_timeSrc, g_timeRttMs, g_lastNapMs, wxField, vbatField, netField, wobField);
     int st = g_s2.publish(STRA2US_APP "/public/heartbeep", hb, HEARTBEAT_TTL_S);
 
     if (!ok)            snprintf(g_s2Status, sizeof(g_s2Status), "read:%s", readErr);
@@ -1280,18 +1437,105 @@ static bool timeFromStra2us(int64_t* trueUs, uint32_t* atMicros) {
 // The fallback: the ESP32's built-in SNTP. One reply, with no allowance
 // for how long it took to arrive, so it is good to a few tenths of a
 // second at best. Used when Stra2us cannot give the time.
-static bool timeFromNtp(int64_t* trueUs, uint32_t* atMicros) {
+static bool timeFromNtp(int64_t* trueUs, uint32_t* atMicros, unsigned long waitMs = 15000) {
     s_ntpHit = false;
     sntp_set_time_sync_notification_cb(onNtp);
     sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
     configTime(0, 0, "pool.ntp.org", "time.nist.gov");
     unsigned long n0 = millis();
-    while (!s_ntpHit && millis() - n0 < 15000) delay(20);
+    while (!s_ntpHit && millis() - n0 < waitMs) delay(20);
     if (!s_ntpHit) return false;
     *trueUs = s_ntpTrueUs;
     *atMicros = (uint32_t)s_ntpAtMicros;
     g_timeRttMs = -1;
     return true;
+}
+
+// The time over whatever network is joined: Stra2us first, NTP if that
+// fails. Sets g_timeSrc. `ntpWaitMs` is how long NTP gets.
+static bool getFix(int64_t* trueUs, uint32_t* atMicros, unsigned long ntpWaitMs) {
+    if (timeFromStra2us(trueUs, atMicros)) {
+        strlcpy(g_timeSrc, "s2", sizeof(g_timeSrc));
+        // Stra2us does not set the clock for us (SNTP does): carry the
+        // fix forward from the moment it was taken to now.
+        setUs(*trueUs + (int64_t)(uint32_t)(micros() - *atMicros));
+        return true;
+    }
+    if (timeFromNtp(trueUs, atMicros, ntpWaitMs)) {
+        strlcpy(g_timeSrc, "ntp", sizeof(g_timeSrc));
+        return true;
+    }
+    return false;
+}
+
+static bool joinNet(const char* ssid, const char* pass, unsigned long waitMs) {
+    WiFi.disconnect();
+    if (pass && pass[0]) WiFi.begin(ssid, pass);
+    else                 WiFi.begin(ssid);
+    unsigned long j0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - j0 < waitMs) delay(50);
+    return WiFi.status() == WL_CONNECTED;
+}
+
+// The fallback when the configured network gives no time (or there is
+// none configured): borrow an open network. Only with open_wifi on.
+//
+// Scan, keep the networks with no security at all, and try up to
+// OPEN_TRIES of them, strongest first: join, then ask for the time. One
+// that lets us join but gives no time (no connectivity, or a sign-in page
+// in the way) is simply passed over; nothing here tries to get through a
+// captive portal. The network that worked last time goes to the front.
+// Otherwise each call starts where the last one stopped (g_openNext), so
+// that among many useless networks successive syncs work through the
+// list and do not keep asking the same three.
+//
+// Trust: Stra2us's replies are signed, NTP's are not, so on a network
+// nobody chose the time is only as good as that network. The face says
+// so for as long as the clock is running on a borrowed network (faceWx).
+//
+// Cost: the scan is 2 to 4 s of radio and each try up to OPEN_JOIN_MS
+// plus the time requests. retryDelay() keeps a clock that finds nothing
+// from repeating this often.
+static const int OPEN_TRIES = 3;
+static const unsigned long OPEN_JOIN_MS = 8000, OPEN_NTP_MS = 6000;
+static bool syncOpen(int64_t* trueUs, uint32_t* atMicros, char* nameOut, size_t nameLen) {
+    int n = WiFi.scanNetworks();        // strongest first
+    static char cand[12][33];
+    int count = 0;
+    for (int i = 0; i < n && count < 12; i++) {
+        if (WiFi.encryptionType(i) != WIFI_AUTH_OPEN) continue;
+        String id = WiFi.SSID(i);
+        if (id.length() == 0 || id.length() > 32 || id == WIFI_SSID) continue;
+        bool dup = false;               // one entry per name, however many access points
+        for (int k = 0; k < count; k++) dup = dup || id == cand[k];
+        if (!dup) strlcpy(cand[count++], id.c_str(), sizeof(cand[0]));
+    }
+    WiFi.scanDelete();
+    Serial.printf("open: %d networks seen, %d open\n", n, count);
+    if (count == 0) return false;
+
+    int order[OPEN_TRIES], tries = 0, last = -1;
+    if (g_netOpen)
+        for (int k = 0; k < count; k++)
+            if (strcmp(cand[k], g_netName) == 0) last = k;
+    if (last >= 0) order[tries++] = last;
+    for (int k = 0; k < count && tries < OPEN_TRIES; k++) {
+        int c = (g_openNext + k) % count;
+        if (c != last) order[tries++] = c;
+    }
+    g_openNext = (g_openNext + OPEN_TRIES) % count;
+
+    for (int t = 0; t < tries; t++) {
+        const char* id = cand[order[t]];
+        if (!joinNet(id, nullptr, OPEN_JOIN_MS)) { Serial.printf("open: %s: no join\n", id); continue; }
+        if (getFix(trueUs, atMicros, OPEN_NTP_MS)) {
+            Serial.printf("open: %s: time from %s\n", id, g_timeSrc);
+            strlcpy(nameOut, id, nameLen);
+            return true;
+        }
+        Serial.printf("open: %s: joined, no time\n", id);
+    }
+    return false;
 }
 
 // Radio up, get the time, learn the clock's rate, Stra2us pass, radio
@@ -1308,23 +1552,21 @@ static void doSync() {
     g_lastSyncTry = hadTime ? (int64_t)(localUs / 1000000LL) : 0;
 
     WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    while (WiFi.status() != WL_CONNECTED && millis() - m0 < 20000) delay(50);
+    int64_t trueUs = 0;
+    uint32_t atMicros = 0;
+    bool got = false, joined = false, open = false;
+    char openName[33] = "";
+    // An empty WIFI_SSID is allowed: such a clock lives on open networks.
+    if (WIFI_SSID[0]) {
+        joined = joinNet(WIFI_SSID, WIFI_PASSWORD, 20000);
+        if (joined) got = getFix(&trueUs, &atMicros, 15000);
+    }
+    if (!got && g_openWifi) {
+        got = open = syncOpen(&trueUs, &atMicros, openName, sizeof(openName));
+        joined = joined || got;
+    }
 
-    if (WiFi.status() == WL_CONNECTED) {
-        int64_t trueUs = 0;
-        uint32_t atMicros = 0;
-        bool got = timeFromStra2us(&trueUs, &atMicros);
-        if (got) {
-            strlcpy(g_timeSrc, "s2", sizeof(g_timeSrc));
-            // Stra2us does not set the clock for us (SNTP does): carry the
-            // fix forward from the moment it was taken to now.
-            setUs(trueUs + (int64_t)(uint32_t)(micros() - atMicros));
-        } else {
-            got = timeFromNtp(&trueUs, &atMicros);
-            if (got) strlcpy(g_timeSrc, "ntp", sizeof(g_timeSrc));
-        }
-
+    {
         if (got) {
             if (hadTime && g_lastSync > 0) {
                 // What our clock read at the instant of the fix, against
@@ -1363,14 +1605,18 @@ static void doSync() {
             g_lastSync = (int64_t)(trueUs / 1000000LL);
             g_lastSyncTry = g_lastSync;
             g_corrBaseUs = nowUs();
+            g_syncFails = 0;
+            g_netOpen = open;
+            strlcpy(g_netName, openName, sizeof(g_netName));
             s2Sync();
-        } else {
+        } else if (joined) {
             strlcpy(g_s2Status, "no_time", sizeof(g_s2Status));
             Serial.println("sync: no time from Stra2us or NTP");
+        } else {
+            strlcpy(g_s2Status, "no_wifi", sizeof(g_s2Status));
+            Serial.println("sync: Wi-Fi did not connect");
         }
-    } else {
-        strlcpy(g_s2Status, "no_wifi", sizeof(g_s2Status));
-        Serial.println("sync: Wi-Fi did not connect");
+        if (!got && g_syncFails < 30) g_syncFails++;
     }
 
     WiFi.disconnect(true);
@@ -1391,11 +1637,26 @@ static void doSync() {
 // sync_interval_s said. It went unnoticed at the six-hour default and
 // showed up as "missing" status lines with the interval set to ten
 // minutes.
+//
+// The retry delay doubles with each failure in a row, from sync_retry_s
+// up to a day: 30 min, 1 h, 2 h ... 24 h at the defaults. A failed sync
+// is the dearest thing this clock does (20 s of radio waiting for its
+// own network, and with open_wifi a scan and several joins on top), and
+// a clock carried somewhere with no usable network would otherwise spend
+// its battery asking. The cost is that after a long outage the clock can
+// take up to a day to notice the network is back; it keeps good time on
+// its own meanwhile, and a RESET asks at once.
+static long retryDelay() {
+    long d = g_syncRetryS;
+    for (int k = 1; k < g_syncFails && d < 86400; k++) d *= 2;
+    return min(d, 86400L);
+}
+
 static bool syncDue() {
     int64_t now = (int64_t)time(nullptr);
     if (now - g_lastSync < g_syncIntervalS) return false;
     bool failedSince = g_lastSyncTry > g_lastSync;
-    return !failedSince || now - g_lastSyncTry >= g_syncRetryS;
+    return !failedSince || now - g_lastSyncTry >= retryDelay();
 }
 
 // --------------------------------------------------------------- sleep --
@@ -1539,10 +1800,27 @@ void setup() {
     // come back to try again after the retry interval. The awake window
     // is honoured first so a mis-typed Wi-Fi password can still be fixed
     // by reflashing.
+    //
+    // During that window the clock keeps trying, every BOOT_RETRY_MS:
+    // someone has just powered it up and is probably standing there, and
+    // a network that was slow to answer (or an open one further down the
+    // list) may do on the next go. After the window it drops to the
+    // ordinary retry pace, starting from the shortest delay.
     if (!timeValid()) {
         show(-1, 0);
-        while (cold && millis() < (unsigned long)g_bootAwakeS * 1000UL) delay(200);
-        sleepFor(g_syncRetryS);
+        static const unsigned long BOOT_RETRY_MS = 20000;
+        unsigned long next = millis() + BOOT_RETRY_MS;
+        while (cold && !timeValid() && millis() < (unsigned long)g_bootAwakeS * 1000UL) {
+            delay(200);
+            if ((long)(millis() - next) >= 0) {
+                doSync();
+                next = millis() + BOOT_RETRY_MS;
+            }
+        }
+        if (!timeValid()) {
+            g_syncFails = 1;
+            sleepFor(retryDelay());
+        }
     }
 
     for (;;) {
@@ -1554,11 +1832,15 @@ void setup() {
             g_lastSlot = (int64_t)slot;
             bool trusted = ((int64_t)now - g_lastSync) < g_syncStaleS;
             if (trusted) {
-                time_t shown = slot + g_timeAdvanceS;
+                // `real` is the true time this redraw stands for; `shown`
+                // adds the wobble, if any. The date comes from `shown`,
+                // the forecast's hour from `real`.
+                time_t real = slot + g_timeAdvanceS;
+                time_t shown = real + wobbleStep(slot);
                 time_t local = shown + localOffset(shown);
                 struct tm t;
                 gmtime_r(&local, &t);
-                int wx = wxFor(shown);
+                int wx = faceWx(wxFor(real));
                 show(t.tm_hour, t.tm_min, (long)(local / g_fullRefreshS),
                      (t.tm_mon + 1) * 1000 + t.tm_mday * 10 + t.tm_wday, wx);
             } else {

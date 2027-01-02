@@ -43,6 +43,13 @@
 // between updates (it draws about 0.1 mA otherwise). XIAO ESP32-C6 only.
 // #define MARTEN_PANEL_PWR 1
 
+// ESP32 (marten) clocks only: when the network above gives no time, scan
+// for open (no password) networks and borrow one. The face marks it. This
+// is the value a clock uses until it has reached Stra2us, where the
+// open_wifi key takes over. WIFI_SSID may be "" for a clock that is to
+// live on open networks alone.
+// #define MARTEN_OPEN_WIFI 1
+
 // ESP32 (marten) clocks only: the battery divider is fitted on D2 (two 1M
 // resistors and 0.1 uF; see fw/marten/marten.ino), so report vbat.
 // #define MARTEN_VBAT 1

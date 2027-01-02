@@ -18,7 +18,12 @@ UNITS = 112     # the shapes below are laid out on a 112 x 112 grid
 SS = 4          # drawn at SS times the size, then reduced
 K = SS * SIZE / UNITS
 NAMES = ["SUN", "MOON", "SUN_CLOUD", "MOON_CLOUD", "CLOUD", "OVERCAST",
-         "SHOWERS", "RAIN", "THUNDER", "SNOW", "FOG"]     # WxIcon 1..11
+         "SHOWERS", "RAIN", "THUNDER", "SNOW", "FOG",     # WxIcon 1..11
+         # Not weather: where the time came from, shown in the weather's
+         # place (NetIcon in marten.ino, which must keep this order).
+         "WIFI_WARN",   # 12: on a network nobody configured
+         "WIFI_OFF",    # 13: the last sync found no network at all
+         "WIFI"]        # 14: the usual network, but no Stra2us (time by NTP)
 
 
 class Pad:
@@ -37,6 +42,22 @@ class Pad:
         self.d.line([x0 * K, y0 * K, x1 * K, y1 * K], fill=ink, width=int(w * K))
         self.circle(x0, y0, w / 2, ink)
         self.circle(x1, y1, w / 2, ink)
+
+    def arc(self, cx, cy, r, w, a0, a1, ink=0):
+        """Part of a ring of radius r and stroke w; angles in degrees,
+        clockwise from three o'clock, with round ends."""
+        self.d.arc([(cx - r) * K, (cy - r) * K, (cx + r) * K, (cy + r) * K],
+                   a0, a1, fill=ink, width=int(w * K))
+        for a in (a0, a1):
+            m = r - w / 2
+            self.circle(cx + m * math.cos(math.radians(a)),
+                        cy + m * math.sin(math.radians(a)), w / 2, ink)
+
+    def wifi(self, cx, cy, s=1.0):
+        """The usual fan: a dot at (cx, cy) and three arcs above it."""
+        self.circle(cx, cy, 8 * s)
+        for r in (30, 52, 74):
+            self.arc(cx, cy, r * s, 11 * s, 227, 313)
 
     def poly(self, pts, ink=0):
         self.d.polygon([(x * K, y * K) for x, y in pts], fill=ink)
@@ -110,6 +131,21 @@ def draw(name):
     elif name == "FOG":
         for y, x0, x1 in ((28, 20, 84), (46, 10, 100), (64, 22, 92), (82, 12, 78)):
             p.line(x0, y, x1, y, 9)
+    elif name == "WIFI":
+        p.wifi(56, 94)
+    elif name == "WIFI_OFF":
+        # The fan struck through; the white line under the stroke keeps
+        # the two apart at small sizes.
+        p.wifi(56, 94)
+        p.line(18, 18, 96, 104, 26, 255)
+        p.line(18, 18, 96, 104, 10)
+    elif name == "WIFI_WARN":
+        # The fan with a warning triangle over its lower right corner.
+        p.wifi(48, 94)
+        p.poly([(76, 38), (34, 112), (118, 112)], 255)
+        p.poly([(76, 50), (46, 106), (106, 106)])
+        p.line(76, 70, 76, 86, 8, 255)
+        p.circle(76, 97, 4.5, 255)
     return p.bits()
 
 

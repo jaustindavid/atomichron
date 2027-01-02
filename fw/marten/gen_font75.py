@@ -35,7 +35,15 @@ from PIL import Image, ImageDraw, ImageFont
 TTF = Path(matplotlib.get_data_path()) / "fonts/ttf/DejaVuSans-Bold.ttf"
 HACK = Path(__file__).parent / "fonts/Hack-Bold.ttf"
 DEGREE = "\x7f"
+ASCII = "".join(chr(c) for c in range(32, 127))
 AMPM_SIZE = 70
+
+
+def c_char(ch):
+    """The character as a C literal."""
+    if ch == DEGREE:
+        return "'\\x7f'"
+    return "'\\%s'" % ch if ch in "'\\" else "'%s'" % ch
 # The time's layout on the 800 x 480 glass (see the top of this file).
 T_LEFT, T_RIGHT, T_TOP, T_AREA_H = 32, 768, 16, 270
 T_GAP, T_COLON_W, T_AMPM_GAP = 12, 64, 14
@@ -45,7 +53,9 @@ FONTS = [
     ("FONT_SMALL", 77, "0123456789-ADEFHIMNORSTUW"),      # cap height about 56 px
     ("FONT_LARGE", 120, "0123456789-" + DEGREE),          # cap height about 87 px
     ("FONT_UNIT", 50, "FC"),                              # the unit, under the degree sign
-    ("FONT_LABEL", 34, "Feslik "),                        # "Feels like"
+    # "Feels like", and a network's name or "NTP" when the band shows
+    # where the time came from: any printable ASCII.
+    ("FONT_LABEL", 34, ASCII),
     ("FONT_AMPM", AMPM_SIZE, "AMP"),                      # beside the time, 12-hour face
 ]
 
@@ -141,7 +151,7 @@ def emit(out, name, glyphs):
     bits, table = [], []
     for g in glyphs:
         assert g["w"] < 256 and g["h"] < 256 and g["adv"] < 256 and -128 <= g["xoff"] < 128
-        c = "'\\x7f'" if g["c"] == DEGREE else f"'{g['c']}'"
+        c = c_char(g["c"])
         table.append(f"    {{ {c}, {g['w']}, {g['h']}, {g['adv']}, {g['xoff']}, {g['yoff']}, {len(bits)} }},")
         bits += g["bits"]
     out.append(f"static const uint8_t {name}_BITS[] = {{")
